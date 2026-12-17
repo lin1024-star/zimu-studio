@@ -407,9 +407,9 @@ class Overlay:
             return
         self._top_job = self.root.after(3000, self._keep_top)
 
-    def show_placeholder(self, text):
+    def show_placeholder(self, text, fg="#6f6f7a"):
         """还没出字幕时先显示一句提示，让人确认窗口在、而且活着。"""
-        self.lines[0]["label"].configure(text=text, fg="#6f6f7a", font=self.fonts["zh_old"])
+        self.lines[0]["label"].configure(text=text, fg=fg, font=self.fonts["zh_old"])
 
     # ---------- 拖动 ----------
     def _drag_start(self, e):

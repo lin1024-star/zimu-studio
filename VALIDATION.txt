@@ -1,3 +1,26 @@
+2.6 之后开发快照验证记录（2026-12-17，未发布安装包）
+验证日期：2026-12-17
+
+范围：在 2.6 之后累计落地的源码改动（仅存档至仓库 main 分支，未升版本号、未重建安装器、未发布 Release）——
+  · 10 个已有文件更新（payload/app.py、core.py、dialogs.py、friendly_errors.py、winsecret.py、
+    live/app.py、live/overlay.py、live/pipeline.py、tests/test_core.py、tests/test_no_undefined_names.py）；
+  · 3 个新增模块（payload/pr_cut.py、payload/timing_rules.py、payload/waveform_align.py）；
+  · 6 个新增测试文件（tests/test_ai_merge.py、test_live_improvements.py、test_pr_cut.py、
+    test_providers.py、test_timing_rules.py、test_waveform_align.py）。
+
+- 自动测试：715 项通过、0 失败、0 错误、1 项环境跳过（unittest discover -s tests -p "test_*.py"，
+  含 test_no_local_paths.py 与 test_no_undefined_names.py）。
+- 主界面界面冒烟：158 项通过（隐藏窗口、写临时目录，未改动真实密钥与配置文件）。
+- 实时字幕无头深度自检：27 项通过（假识别模型 + 假翻译线程，不联网、不花钱）。
+- 真实接口实测（经本人授权使用本人账号）：
+  · Google Gemini（gemini-4-neon）完成一段 92 句日语字幕的批量翻译与中文自检，
+    92/92 全部返回、中文自检 0 报错，主界面实时累计显示估算花费。
+- 未覆盖、不能据此宣称完整发版验收：
+  · Premiere Pro 粗剪 XML 实机导入验收；
+  · 校对区手动合句与「AI 语义合句…」的前台真人点击验收；
+  · 实时字幕切换 Google Gemini 后的真实直播测试；
+  · C# 安装器重新构建、离线安装升级与全新 Windows 环境验证。
+
 实时字幕补丁补充验证（2.6 候选，未发布）
 验证日期：2026-10-29
 

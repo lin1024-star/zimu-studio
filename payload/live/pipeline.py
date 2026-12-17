@@ -5,6 +5,8 @@
   RIGHT=1.5s  只提交「已经说了至少 1.5 秒」的内容（末尾还没有右文，不可靠）
   STEP=2.0s   每 2 秒识别一次 —— 显卡实测每步 1.7 秒，占用约 88%，跟得上
 """
+import json
+import os
 import queue
 import re
 import sys
@@ -23,6 +25,30 @@ def _is_cjk_language(code):
     英语这类必须加空格，否则出来是「Helloeveryone」✗（2026-10-14 实测）。
     """
     return (code or "ja").strip().lower()[:2] in ("ja", "zh", "ko", "yue")
+
+
+_PUNCT_RE = re.compile(r"[\s。、！？…・,.!?~〜ー―\-「」『』()（）\[\]【】\"'’”]+")
+
+
+def is_noise_fragment(text, language="ja"):
+    """纯标点或日语单假名口癖残片（如 ポ / よ / ん / だ）：顶掉上一句还白花翻译费。"""
+    core = _PUNCT_RE.sub("", text or "")
+    if not core:
+        return True
+    if _is_cjk_language(language) and len(core) == 1:
+        ch = core[0]
+        if ("\u3040" <= ch <= "\u309f") or ("\u30a0" <= ch <= "\u30ff"):
+            return True
+    return False
+
+
+def is_fatal_translate_error(exc):
+    """重试也没用的翻译错误（密钥失效 / 余额不足 / 权限或模型不存在）。"""
+    msg = str(exc or "")
+    return any(tag in msg for tag in (
+        "HTTP 401", "HTTP 402", "HTTP 403", "HTTP 404",
+        "有效的 DeepSeek API 密钥", "DeepSeek 模型名称",
+    ))
 
 
 DEFAULTS = {
@@ -84,6 +110,7 @@ class SentenceAssembler:
         self.last_feed_wall = 0.0
         self.sentence_id = 0          # 每句一个号，界面靠它把「半句」和「整句」认成同一行
         self.partial_sent = False     # 这一句的半成品已经发过了吗
+        self.filtered = 0             # 拦掉的纯标点 / 单假名碎片数
         # 拼接词之间要不要空格：中日文不加；英语这类**必须加** ——
         # 2026-10-14 实测：写死不加空格时，英文素材出来是
         # 「Helloeveryone,welcomebacktothestream」✗ 中文翻译也跟着受影响
@@ -157,10 +184,13 @@ class SentenceAssembler:
             return
         text = self._join(self.words).strip()
         if text:
-            self.on_sentence({"id": self.sentence_id, "partial": False,
-                              "start": self.words[0][0], "end": self.words[-1][1], "ja": text,
-                              "commit_wall": self.last_feed_wall,
-                              "flush_wall": time.time()})
+            if not self.partial_sent and is_noise_fragment(text, self.cfg.get("language")):
+                self.filtered += 1
+            else:
+                self.on_sentence({"id": self.sentence_id, "partial": False,
+                                  "start": self.words[0][0], "end": self.words[-1][1], "ja": text,
+                                  "commit_wall": self.last_feed_wall,
+                                  "flush_wall": time.time()})
         self.words = []
         self.pending_since = 0.0
         self.partial_sent = False
@@ -374,10 +404,11 @@ class Translator(threading.Thread):
     """
 
     def __init__(self, key, model, glossary_getter, on_result, on_error=None,
-                 max_pending=3, batch_max=6, batch_wait=0.12):
+                 max_pending=3, batch_max=6, batch_wait=0.12, provider=None):
         super().__init__(daemon=True)
         self.key = key
         self.model = model
+        self.provider = provider
         self.glossary_getter = glossary_getter
         self.on_result = on_result
         self.on_error = on_error
@@ -386,9 +417,12 @@ class Translator(threading.Thread):
         self.batch_wait = batch_wait
         self.q = queue.Queue()
         self.stop_event = threading.Event()
-        self.stats = {"batches": 0, "lines": 0, "dropped": 0, "seconds": 0.0, "errors": 0}
+        self.stats = {"batches": 0, "lines": 0, "dropped": 0, "seconds": 0.0, "errors": 0,
+                      "reused": 0, "input_tokens": 0, "output_tokens": 0, "cost_cny": 0.0}
         self._ja_tables = None
         self.stats["ja_fixed"] = 0
+        self._partial_cache = {}
+        self.fatal_error = None
 
     def _fix_ja(self, sentence):
         """按「日文纠正表」把听错的词改对，再送去翻译。
@@ -414,6 +448,9 @@ class Translator(threading.Thread):
         return {**sentence, "ja": fixed}
 
     def submit(self, sentence):
+        if self.fatal_error is not None:
+            self.stats["dropped"] += 1
+            return
         sentence = self._fix_ja(sentence)
         while self.q.qsize() >= self.max_pending:
             try:
@@ -428,9 +465,49 @@ class Translator(threading.Thread):
     def pending(self):
         return self.q.qsize()
 
+    def _drain_pending(self):
+        while True:
+            try:
+                self.q.get_nowait()
+                self.stats["dropped"] += 1
+            except queue.Empty:
+                break
+
+    def _dedup_batch(self, batch):
+        """同批里整句已到时省掉过时半句；整句原文和刚翻过的半句完全相同时直接复用译文。"""
+        final_ids = {s.get("id") for s in batch
+                     if not s.get("partial") and s.get("id") is not None}
+        to_call = []
+        for s in batch:
+            sid = s.get("id")
+            if s.get("partial") and sid in final_ids:
+                continue
+            if not s.get("partial") and sid is not None:
+                cached = self._partial_cache.pop(sid, None)
+                if cached is not None and cached[0] == s["ja"]:
+                    now = time.time()
+                    self.stats["reused"] += 1
+                    self.on_result({**s, "zh": cached[1],
+                                    "tr_start_wall": now, "tr_wall": now})
+                    continue
+            to_call.append(s)
+        return to_call
+
     def run(self):
         import core
-        client = core.DeepSeekClient(self.key, self.model)
+        try:
+            prov = (self.provider or "").strip().lower()
+            if prov and prov != "deepseek":
+                client = core.DeepSeekClient(self.key or "", self.model, provider=prov)
+            else:
+                client = core.DeepSeekClient(self.key or "", self.model)
+        except Exception as exc:  # noqa: BLE001
+            self.stats["errors"] += 1
+            self.fatal_error = exc
+            if self.on_error:
+                self.on_error(exc)
+            self._drain_pending()
+            return
         while not self.stop_event.is_set():
             try:
                 first = self.q.get(timeout=0.3)
@@ -445,6 +522,9 @@ class Translator(threading.Thread):
                         batch.append(self.q.get_nowait())
                     except queue.Empty:
                         break
+            batch = self._dedup_batch(batch)
+            if not batch:
+                continue
             cues = [core.Cue(i + 1, s["start"], s["end"], s["ja"]) for i, s in enumerate(batch)]
             t0 = time.time()
             request_wall = t0
@@ -454,6 +534,11 @@ class Translator(threading.Thread):
                 self.stats["errors"] += 1
                 if self.on_error:
                     self.on_error(exc)
+                if is_fatal_translate_error(exc):
+                    self.fatal_error = exc
+                    self.stats["dropped"] += len(batch)
+                    self._drain_pending()
+                    return
                 # 攒批省时间，代价是失败会连坐：一次请求翻 5 条，失败就丢 5 条。
                 # 所以失败的要放回去重试（最多 2 次），别让一次网络抖动吃掉一整段话。
                 for s in batch:
@@ -466,10 +551,22 @@ class Translator(threading.Thread):
             self.stats["seconds"] += time.time() - t0
             self.stats["batches"] += 1
             self.stats["lines"] += len(batch)
+            in_tok = int(getattr(client, "input_tokens", 0) or 0)
+            out_tok = int(getattr(client, "output_tokens", 0) or 0)
+            self.stats["input_tokens"] = in_tok
+            self.stats["output_tokens"] = out_tok
+            if in_tok or out_tok:
+                spent = core.calc_token_cost(self.model, in_tok, out_tok, provider=self.provider)
+                self.stats["cost_cny"] = spent["cny"]
             done_wall = time.time()
             for i, s in enumerate(batch):
                 zh = got.get(i + 1)
                 if zh:
+                    sid = s.get("id")
+                    if s.get("partial") and sid is not None:
+                        self._partial_cache[sid] = (s["ja"], zh)
+                        if len(self._partial_cache) > 16:
+                            self._partial_cache.pop(next(iter(self._partial_cache)))
                     # tr_start_wall = 这一批请求真正开始的时刻；tr_wall = 拿到结果的时刻。
                     # 前者减 submit_wall 就是排队时间，两者之差是接口耗时（2026-10-29）。
                     self.on_result({**s, "zh": zh,
@@ -479,16 +576,36 @@ class Translator(threading.Thread):
         self.stop_event.set()
 
 
-def load_key(root=None):
-    """读本机保存的 API 密钥（实时字幕翻译要用）。
+def load_provider_config(root=None):
+    """读出主界面当前选中的翻译服务商、模型和对应密钥（实时字幕与主界面共用）。"""
+    import core
+    if root is None:
+        from live import studio
+        root = studio.find_root()
+    root = Path(root)
+    settings = {}
+    try:
+        settings = json.loads((root / "settings.json").read_text("utf-8"))
+        if not isinstance(settings, dict):
+            settings = {}
+    except Exception:  # noqa: BLE001
+        settings = {}
+    provider = core.provider_code(settings.get("provider", core.DEFAULT_PROVIDER))
+    models = settings.get("provider_models") if isinstance(settings.get("provider_models"), dict) else {}
+    saved_model = (models.get(provider) or settings.get("model") or "").strip()
+    if provider == "gemini":
+        model = saved_model if saved_model.lower().startswith("gemini") else core.GEMINI_DEFAULT_MODEL
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    else:
+        # 实时字幕用 DeepSeek 时默认选响应最快的 flash 模型
+        model = saved_model if saved_model == core.DEFAULT_MODEL else core.DEFAULT_MODEL
+        env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    key = env_key or load_key(root, provider=provider) or ""
+    return provider, model, key
 
-    2026-10-16 清掉两处**开发机残留**（这个文件最早是当独立脚本写的）：
-      · 默认值原来写死开发机的安装路径 ✗ → 改成不给就按 studio.find_root() 自己找，
-        跟程序里其它地方一致
-      · 原来往 sys.path 塞的是**开发时那个代码仓库**的目录 ✗
-        → 别人机器上根本没有这个路径。改成塞本模块所在的程序目录 ——
-        winsecret.py 就在那儿（开发时是 payload/，装好后是 app-<版本>/）
-    """
+
+def load_key(root=None, provider=None):
+    """读本机保存的 API 密钥（实时字幕翻译要用）。"""
     import base64
     import json
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -498,7 +615,13 @@ def load_key(root=None):
         root = studio.find_root()
     path = Path(root) / winsecret.SECRET_FILE
     blob = winsecret.unprotect(base64.b64decode(path.read_text("ascii")))
-    return json.loads(blob).get("key")
+    data = json.loads(blob)
+    target = (provider or "deepseek").strip().lower() or "deepseek"
+    if isinstance(data.get("keys"), dict) and target in data["keys"]:
+        return data["keys"].get(target)
+    if target == "deepseek":
+        return data.get("key")
+    return None
 
 
 # ---------- 延迟拆解（2026-10-29 加） ----------

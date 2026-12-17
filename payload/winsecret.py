@@ -63,22 +63,61 @@ def unprotect(blob):
         _free(data_out)
 
 
+_MULTI_PREFIX = '{"__ss_keys__":'
+
+
+def pack_keys(keys):
+    """把多服务商密钥打包成单字符串，仍经由 save_key(value) 落盘。"""
+    cleaned = {str(k): str(v).strip() for k, v in (keys or {}).items() if str(v or "").strip()}
+    if not cleaned:
+        return ""
+    if set(cleaned) == {"deepseek"}:
+        return cleaned["deepseek"]
+    return json.dumps({"__ss_keys__": 2, "keys": cleaned}, ensure_ascii=False)
+
+
+def _decode_payload(raw_text):
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get("keys"), dict):
+        out = {str(k): str(v).strip() for k, v in data["keys"].items() if str(v or "").strip()}
+        if not out.get("deepseek") and str(data.get("key") or "").strip():
+            out["deepseek"] = str(data["key"]).strip()
+        return out
+    single = str(data.get("key") or "").strip()
+    return {"deepseek": single} if single else {}
+
+
 def save_key(api_key):
-    payload = json.dumps({"v": 1, "key": api_key}, ensure_ascii=False).encode("utf-8")
+    raw = str(api_key or "")
+    if raw.startswith(_MULTI_PREFIX):
+        keys = _decode_payload(raw)
+        payload_obj = {"v": 2, "key": keys.get("deepseek", ""), "keys": keys}
+    else:
+        single = raw.strip()
+        payload_obj = {"v": 1, "key": single}
+    payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
     blob = protect(payload)
     atomic_write(DATA_ROOT / SECRET_FILE, base64.b64encode(blob).decode("ascii"))
 
 
-def load_key():
+def load_keys():
     path = DATA_ROOT / SECRET_FILE
     if not path.is_file():
-        return None
+        return {}
     try:
         payload = unprotect(base64.b64decode(path.read_text("ascii")))
-        return json.loads(payload).get("key")
+        return _decode_payload(payload)
     except Exception:
         # A stale or unreadable blob simply means "not remembered".
-        return None
+        return {}
+
+
+def load_key(provider=None):
+    keys = load_keys()
+    target = (provider or "deepseek").strip().lower() or "deepseek"
+    return keys.get(target) or None
 
 
 def forget_key():

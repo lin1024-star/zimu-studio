@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -31,15 +32,17 @@ from core import (APP_VERSION, DEFAULT_MODEL, GLOSSARY_LIMIT, Cue, DeepSeekClien
 # 其中「中文自检结果存进项目」那处被 try/except 吞掉了，于是**结果从来没存下来** ✗
 import core
 from diagnostics import PHASES, Diagnostics, error_info
-from dialogs import (AddCueDialog, AssStyleDialog, ChineseCheckDialog, DurationDialog,
-                     ExportDialog, JaFixConfirmDialog,
-                     JaIssueDialog, OffsetDialog, RuleScopeDialog, SrtImportDialog,
-                     TimelineQcDialog)
+from dialogs import (AddCueDialog, AssStyleDialog, AssTimingConfirmDialog, ChineseCheckDialog,
+                     DurationDialog, ExportDialog, JaFixConfirmDialog,
+                     JaIssueDialog, OffsetDialog, PrCutDialog, RuleScopeDialog, SrtImportDialog,
+                     TimelineQcDialog, TimingRuleManagerDialog)
 from paths import data_root
 import chinese_check
 import friendly_errors
 import ja_fix
+import pr_cut
 import timeline_qc
+import timing_rules
 
 APP_DIR = Path(__file__).resolve().parent
 USER_DIR = data_root()
@@ -184,6 +187,8 @@ class Application(tk.Tk):
         self.seen_terminal = False
         self.close_when_stopped = False
         self.checking = False          # 中文自检是否正在跑
+        self.ai_merging = False        # AI 语义合句是否正在跑
+        self._live_spent_recorded = 0.0
         self.current_config = None
         self.active_stage = ""
         self.task_kind = "job"
@@ -210,15 +215,35 @@ class Application(tk.Tk):
         saved_device = self.settings.get("device", "CPU（直接使用）")
         self.device_var = tk.StringVar(value="NVIDIA GPU（4 GB 省显存）" if saved_device.startswith("NVIDIA") else "CPU（直接使用）")
         self.local_model_var = tk.StringVar(value=self.settings.get("local_model", ""))
-        remembered_key = ""
+        self.provider_keys = {}
         try:
-            from winsecret import load_key
-            remembered_key = load_key() or ""
+            import winsecret
+            if hasattr(winsecret, "load_keys"):
+                self.provider_keys = dict(winsecret.load_keys() or {})
+            else:
+                legacy = winsecret.load_key() or ""
+                if legacy:
+                    self.provider_keys = {core.DEFAULT_PROVIDER: legacy}
         except Exception:
-            remembered_key = ""
-        self.api_key_var = tk.StringVar(value=os.environ.get("DEEPSEEK_API_KEY", "") or remembered_key)
+            self.provider_keys = {}
+        saved_provider = core.provider_code(self.settings.get("provider", core.DEFAULT_PROVIDER))
+        self._active_provider = saved_provider
+        self.provider_var = tk.StringVar(value=core.provider_name(saved_provider))
+        raw_pmodels = self.settings.get("provider_models")
+        self.provider_models = {
+            "deepseek": (raw_pmodels.get("deepseek") if isinstance(raw_pmodels, dict) else None)
+            or (self.settings.get("model") if not str(self.settings.get("model", "")).lower().startswith("gemini") else DEFAULT_MODEL)
+            or DEFAULT_MODEL,
+            "gemini": (raw_pmodels.get("gemini") if isinstance(raw_pmodels, dict) else None)
+            or (self.settings.get("model") if str(self.settings.get("model", "")).lower().startswith("gemini") else core.GEMINI_DEFAULT_MODEL)
+            or core.GEMINI_DEFAULT_MODEL,
+        }
+        env_var = "GEMINI_API_KEY" if saved_provider == "gemini" else "DEEPSEEK_API_KEY"
+        remembered_key = self.provider_keys.get(saved_provider, "")
+        self.api_key_var = tk.StringVar(value=os.environ.get(env_var, "") or remembered_key)
         self.remember_var = tk.BooleanVar(value=bool(remembered_key))
-        self.model_var = tk.StringVar(value=self.settings.get("model", DEFAULT_MODEL))
+        self.model_var = tk.StringVar(value=self.provider_models.get(saved_provider) or core.PROVIDER_DEFAULT_MODELS[saved_provider])
+        self.provider_hint_var = tk.StringVar()
         self.ass_style_var = tk.StringVar(value=self.settings.get("ass_style_file", ""))
         self.ass_style_name_var = tk.StringVar(value=self.settings.get("ass_style_name", "Default"))
         self.alert_var = tk.BooleanVar(value=bool(self.settings.get("alert_when_done", True)))
@@ -235,12 +260,18 @@ class Application(tk.Tk):
         self.recommended_model = ""
         self.force_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="选择视频，或打开已有项目 / SRT 直接校对。")
+        spent_info = self.settings.get("spent_stats") or {}
+        self.total_spent_cny = float(spent_info.get("total_cny", 0.0) or 0.0) if isinstance(spent_info, dict) else 0.0
+        self.session_spent_cny = 0.0
+        self.spend_var = tk.StringVar()
         self.summary_var = tk.StringVar(value="尚未载入字幕")
         self.time_start = tk.StringVar()
         self.time_end = tk.StringVar()
         self.busy_controls = []
         self.configure_style()
         self.build_ui()
+        self._refresh_provider_hint()
+        self._refresh_spend_label()
         self.refresh_model_hint()
         self.bind("<F4>", lambda event: self.set_duration())
         self.protocol("WM_DELETE_WINDOW", self.close_app)
@@ -326,9 +357,17 @@ class Application(tk.Tk):
         现在点保存就存；而且 persist_api_key 已经改成"框空着就不动"，不会误删。
         """
         self.persist_api_key()
+        prov = getattr(self, "_active_provider", core.DEFAULT_PROVIDER)
+        pmodels = dict(getattr(self, "provider_models", None) or {})
+        cur_model = self.model_var.get().strip()
+        if cur_model:
+            pmodels[prov] = cur_model
         data = {"output": self.out_var.get(), "language": self.lang_var.get(),
                 "asr_model": self.asr_var.get(), "device": self.device_var.get(),
-                "local_model": self.local_model_var.get(), "model": self.model_var.get(),
+                "local_model": self.local_model_var.get(),
+                "provider": prov, "model": cur_model or core.PROVIDER_DEFAULT_MODELS.get(prov, DEFAULT_MODEL),
+                "provider_models": pmodels,
+                "spent_stats": {"total_cny": round(float(getattr(self, "total_spent_cny", 0.0) or 0.0), 6)},
                 "glossary": self.glossary_for_settings(),
                 "ass_style_file": self.ass_style_var.get(), "ass_style_name": self.ass_style_name_var.get(),
                 "alert_when_done": bool(self.alert_var.get()),
@@ -469,7 +508,10 @@ class Application(tk.Tk):
 
         self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
         self.progress.grid(row=2, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(main, textvariable=self.status_var, style="Muted.TLabel").grid(row=3, column=0, sticky="w")
+        status_row = ttk.Frame(main)
+        status_row.grid(row=3, column=0, sticky="ew")
+        ttk.Label(status_row, textvariable=self.status_var, style="Muted.TLabel").pack(side="left")
+        ttk.Label(status_row, textvariable=self.spend_var, style="Muted.TLabel").pack(side="right", padx=(12, 0))
 
         # 不常用的都收在这里，默认不显示 —— 主界面只留一条主线
         self.more_frame = ttk.Frame(main)
@@ -480,6 +522,8 @@ class Application(tk.Tk):
         ttk.Label(more_tools, text="检查与微调", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         self.axis_button = self.button(more_tools, "待确认…", self.show_axis_review, side="left", padx=4)
         self.button(more_tools, "时间轴体检…", self.check_timeline, side="left", padx=4)
+        self.timing_rule_button = self.button(more_tools, "打轴规范…", self.manage_timing_rules, side="left", padx=4,
+                                              busy=False)
         self.ass_style_button = self.button(more_tools, "ASS 样式…", self.edit_ass_style, side="left", padx=4,
                                             busy=False)
         ttk.Label(more_tools, text="　").pack(side="left")
@@ -547,6 +591,7 @@ class Application(tk.Tk):
             entry.pack(side="left", padx=5)
             self.busy_controls.append(entry)
         self.button(row, "保存此条修改", self.save_current, side="left", padx=(10, 0))
+        self.button(row, "合并到下一句", self.merge_with_next, side="left", padx=(8, 0))
         self.button(row, "这句识别错了", self.report_issue, side="left", padx=8, busy=False)
         ttk.Label(row, text="（清空中文可补译此条）", style="Muted.TLabel").pack(side="left", padx=6)
 
@@ -555,6 +600,8 @@ class Application(tk.Tk):
         self.ccheck_button = ttk.Button(ccheck_row, text="中文自检（找可能翻错的句子）",
                                         command=self.show_chinese_check)
         self.ccheck_button.pack(side="left")
+        self.ai_merge_button = self.button(ccheck_row, "AI 语义合句…", self.run_ai_merge,
+                                           side="left", padx=(8, 0))
         ttk.Label(ccheck_row, text="翻译完自动跑一遍；点开可看已保存的结果，需要时再点「重新检查」。只报不改。",
                   style="Muted.TLabel").pack(side="left", padx=8)
 
@@ -562,8 +609,9 @@ class Application(tk.Tk):
         export.grid(row=10, column=0, sticky="ew", pady=(14, 6))
         ttk.Label(export, text="④ 导出", font=(FONT_FAMILY, 11, "bold")).pack(side="left", padx=(0, 10))
         self.full_export_button = self.button(export, "导出文件…", lambda: self.manual_export(True), side="left")
+        self.pr_cut_button = self.button(export, "PR 粗剪…", self.export_pr_cut, side="left", padx=(8, 0))
         self.button(export, "打开输出文件夹", self.open_output, busy=False, side="left", padx=8)
-        ttk.Label(export, text="可勾选：原文 / 中文 / 混合版（SRT、TXT）、中文 ASS、空轴",
+        ttk.Label(export, text="可导出字幕，或看着中文挑片段导出 PR 粗剪工程（.xml + .srt）",
                   style="Muted.TLabel").pack(side="left", padx=10)
 
         self.logs = ScrolledText(main, height=3, wrap="word", font=(FONT_FAMILY, 9), bg="#e6edf3", fg=MUTED, relief="flat", state="disabled")
@@ -592,42 +640,53 @@ class Application(tk.Tk):
             return label
 
         # ---------- 一、翻译（左上） ----------
-        translate = card(top_left, "DeepSeek 翻译")
-        ttk.Label(translate, text="API 密钥").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+        translate = card(top_left, "翻译 API（DeepSeek / Google Gemini）")
+        ttk.Label(translate, text="服务商").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+        self.provider_combo = ttk.Combobox(
+            translate, textvariable=self.provider_var, values=list(core.PROVIDER_CHOICES),
+            state="readonly", width=26)
+        self.provider_combo.grid(row=0, column=1, sticky="w", pady=4)
+        self.provider_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_provider_changed())
+        self.busy_controls.append(self.provider_combo)
+
+        ttk.Label(translate, text="API 密钥").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
         self.key_entry = ttk.Entry(translate, textvariable=self.api_key_var, show="●")
-        self.key_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        self.key_entry.grid(row=1, column=1, sticky="ew", pady=4)
         show = tk.BooleanVar(value=False)
         show_btn = ttk.Checkbutton(
             translate, text="显示", variable=show,
             command=lambda: self.key_entry.configure(show="" if show.get() else "●"))
-        show_btn.grid(row=0, column=2, sticky="w", padx=(10, 0))
+        show_btn.grid(row=1, column=2, sticky="w", padx=(10, 0))
         self.busy_controls.extend([self.key_entry, show_btn])
         remember_btn = ttk.Checkbutton(
             translate, text="记住密钥（本机加密保存；取消勾选即清除）",
             variable=self.remember_var)
-        remember_btn.grid(row=1, column=1, columnspan=2, sticky="w")
+        remember_btn.grid(row=2, column=1, columnspan=2, sticky="w")
         self.busy_controls.append(remember_btn)
 
-        ttk.Label(translate, text="翻译模型").grid(row=2, column=0, sticky="w", padx=(0, 12), pady=(10, 4))
-        model_combo = ttk.Combobox(translate, textvariable=self.model_var,
-                                   values=[DEFAULT_MODEL, "deepseek-v4-pro"], width=26)
-        model_combo.grid(row=2, column=1, sticky="w", pady=(10, 4))
-        self.busy_controls.append(model_combo)
-        note(translate, "可填账户可用的模型 ID（非思考模式翻译）。", 3)
+        ttk.Label(translate, text="翻译模型").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=(10, 4))
+        self.model_combo = ttk.Combobox(
+            translate, textvariable=self.model_var,
+            values=list(core.PROVIDER_MODELS.get(self._active_provider, core.PROVIDER_MODELS["deepseek"])),
+            width=26)
+        self.model_combo.grid(row=3, column=1, sticky="w", pady=(10, 4))
+        self.busy_controls.append(self.model_combo)
+        ttk.Label(translate, textvariable=self.provider_hint_var, style="Muted.TLabel",
+                  wraplength=380, justify="left").grid(row=4, column=1, columnspan=2, sticky="w", pady=(2, 2))
 
         ttk.Label(translate, text="人名 / 术语说明").grid(
-            row=4, column=0, sticky="nw", padx=(0, 12), pady=4)
+            row=5, column=0, sticky="nw", padx=(0, 12), pady=4)
         self.glossary_hint_var = tk.StringVar()
         self.glossary = ScrolledText(translate, height=3, width=24, wrap="word",
                                      font=(FONT_FAMILY, 10))
-        self.glossary.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+        self.glossary.grid(row=5, column=1, columnspan=2, sticky="ew", pady=4)
         self.glossary.insert("1.0", self.settings.get("glossary", ""))
         self.glossary.edit_modified(False)
         self.glossary.bind("<<Modified>>", self.refresh_glossary_hint)
         self.refresh_glossary_hint()
-        note(translate, "一行一条，例如 John Smith = 约翰·史密斯。只影响翻译；已有中文不会被自动重译。", 5)
+        note(translate, "一行一条，例如 John Smith = 约翰·史密斯。只影响翻译；已有中文不会被自动重译。", 6)
         force = ttk.Checkbutton(translate, text="重新翻译全部（会重新消耗 API 额度）", variable=self.force_var)
-        force.grid(row=6, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        force.grid(row=7, column=1, columnspan=2, sticky="w", pady=(6, 0))
         self.busy_controls.append(force)
 
         # ---------- 二、本地识别（右上；含自动检测 + 推荐，功能没动） ----------
@@ -852,6 +911,75 @@ class Application(tk.Tk):
                   style="Muted.TLabel", justify="left").pack(anchor="w", pady=(6, 0))
         self.refresh_live()           # 每秒刷一次这一页（没启动时也刷，句数会跟着变 ✓）
 
+    def _api_config(self):
+        """返回当前选中的 (provider, api_key, model)。"""
+        prov = getattr(self, "_active_provider", core.DEFAULT_PROVIDER)
+        key = self.api_key_var.get().strip()
+        model = self.model_var.get().strip() or core.PROVIDER_DEFAULT_MODELS.get(prov, DEFAULT_MODEL)
+        return prov, key, model
+
+    def _refresh_provider_hint(self):
+        if not hasattr(self, "provider_hint_var"):
+            return
+        prov = getattr(self, "_active_provider", core.DEFAULT_PROVIDER)
+        if prov == "gemini":
+            self.provider_hint_var.set(
+                "填入 Google AI Studio（aistudio.google.com）申请的 Gemini API Key；"
+                "推荐选 gemini-3.8-flash 或 gemini-4-hydrogen（支持手动输入任意新模型 ID）。")
+        else:
+            self.provider_hint_var.set("可填 DeepSeek 官方账户可用的模型 ID（非思考模式翻译）。")
+
+    def _refresh_spend_label(self):
+        if not hasattr(self, "spend_var"):
+            return
+        sess = float(getattr(self, "session_spent_cny", 0.0) or 0.0)
+        tot = float(getattr(self, "total_spent_cny", 0.0) or 0.0)
+        self.spend_var.set(
+            f"大概花费：本次 {core.format_cny(sess)} · 累计 {core.format_cny(tot)}"
+        )
+
+    def record_spend(self, cny_amount):
+        """累加实际调用的大概花费（人民币），刷新显示并静默持久化。"""
+        delta = max(0.0, float(cny_amount or 0.0))
+        if delta <= 0.0:
+            return
+        self.session_spent_cny = float(getattr(self, "session_spent_cny", 0.0) or 0.0) + delta
+        self.total_spent_cny = float(getattr(self, "total_spent_cny", 0.0) or 0.0) + delta
+        self._refresh_spend_label()
+        try:
+            self.settings["spent_stats"] = {"total_cny": round(self.total_spent_cny, 6)}
+            data = self.read_settings()
+            if data:
+                data["spent_stats"] = self.settings["spent_stats"]
+                atomic_write(CONFIG_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+        except Exception:                                     # noqa: BLE001
+            pass
+
+    def on_provider_changed(self):
+        """在「DeepSeek 官方 / Google Gemini 官方」间切换，各自独立记忆密钥与模型。"""
+        old_prov = getattr(self, "_active_provider", core.DEFAULT_PROVIDER)
+        new_prov = core.provider_code(self.provider_var.get())
+        if new_prov == old_prov:
+            return
+        old_key = self.api_key_var.get().strip()
+        if old_key:
+            self.provider_keys[old_prov] = old_key
+        elif not self.remember_var.get():
+            self.provider_keys.pop(old_prov, None)
+        old_model = self.model_var.get().strip()
+        if old_model:
+            self.provider_models[old_prov] = old_model
+
+        self._active_provider = new_prov
+        env_var = "GEMINI_API_KEY" if new_prov == "gemini" else "DEEPSEEK_API_KEY"
+        saved_key = self.provider_keys.get(new_prov, "")
+        self.api_key_var.set(os.environ.get(env_var, "") or saved_key)
+        self.remember_var.set(bool(saved_key) or bool(self.provider_keys))
+        if hasattr(self, "model_combo"):
+            self.model_combo.configure(values=list(core.PROVIDER_MODELS.get(new_prov, ())))
+        self.model_var.set(self.provider_models.get(new_prov) or core.PROVIDER_DEFAULT_MODELS.get(new_prov, DEFAULT_MODEL))
+        self._refresh_provider_hint()
+
     def live_language_code(self):
         """实时字幕页上选的语言 → 语言代码（日语 / 英语）。
 
@@ -864,18 +992,25 @@ class Application(tk.Tk):
         if getattr(self, "live", None) is not None and self.live.started_at:
             return
         try:
-            self.save_settings()          # 先把术语表存进设置文件，实时这一边才读到同一份 ✓
+            self.save_settings()          # 先把服务商/模型/术语表存进设置文件，实时这一边才读到同一份 ✓
         except Exception as exc:          # noqa: BLE001
             self.safe_log(f"启动实时字幕前保存设置失败（继续启动）：{type(exc).__name__}")
+        prov, live_key, cur_model = self._api_config()
+        live_model = cur_model if prov == "gemini" else DEFAULT_MODEL
+        self._live_spent_recorded = 0.0
         try:
             if getattr(self, "live", None) is None:
                 # 懒导入：live 这一套导入时会改 sys.path、拉声音库，
                 # 不该在开软件的时候就做（用不到的人完全不受影响 ✓）
                 from live.app import LiveApp
-                self.live = LiveApp(master=self, language=self.live_language_code())
+                self.live = LiveApp(master=self, language=self.live_language_code(),
+                                    provider=prov, model=live_model, api_key=live_key)
             else:
                 self.live.reload_glossary()
                 self.live.language = self.live_language_code()
+                self.live.provider_override = prov
+                self.live.model_override = live_model
+                self.live.key_override = live_key
             self.live.start()
         except Exception as exc:          # noqa: BLE001
             self.log(f"实时字幕启动失败：{type(exc).__name__}: {exc}")
@@ -886,7 +1021,7 @@ class Application(tk.Tk):
         self.live_stop_btn.configure(state="normal")
         self.live_export_srt.configure(state="normal")
         self.live_export_txt.configure(state="normal")
-        self.log("实时字幕已启动 —— 悬浮窗可以拖动、暂停、调外观；当场加术语立刻生效。")
+        self.log(f"实时字幕已启动（{core.provider_name(prov)} / {live_model}）—— 悬浮窗可以拖动、暂停、调外观；当场加术语立刻生效。")
         self.refresh_live()
 
     def stop_live(self):
@@ -908,13 +1043,20 @@ class Application(tk.Tk):
         try:
             if live is not None:
                 st = live.stats()
+                live_cny = float(st.get("cost_cny") or 0.0)
+                if live_cny > float(getattr(self, "_live_spent_recorded", 0.0) or 0.0) + 1e-8:
+                    delta = live_cny - float(getattr(self, "_live_spent_recorded", 0.0) or 0.0)
+                    self._live_spent_recorded = live_cny
+                    self.record_spend(delta)
                 parts = st.get("parts") or {}
                 part_txt = (f"　拆解 识别{parts['recog']:.1f}+等句{parts['assembly']:.1f}"
                             f"+翻译{parts['trans']:.1f}") if parts else ""
+                cost_txt = (f"　大概花费 {core.format_cny(live_cny)}"
+                            if (st.get("input_tokens") or st.get("output_tokens")) else "")
                 self.live_stats.configure(
                     text=f"运行时长 {st['minutes']:.1f} 分钟　延迟中位 {st['median']:.1f}s　"
                          f"每步 {st['per_step']:.2f}s / 预算 {st['budget']:.1f}s　"
-                         f"已出 {st['sentences']} 句{part_txt}")
+                         f"已出 {st['sentences']} 句{part_txt}{cost_txt}")
                 if live.history:
                     last = live.history[-1]
                     self.live_last.configure(
@@ -1326,7 +1468,9 @@ class Application(tk.Tk):
                 self.lang_var.set(core.language_name(lang))
                 profile = self.project.get("translation_profile", {})
                 if profile:
-                    self.model_var.set(profile.get("model", DEFAULT_MODEL))
+                    saved_m = profile.get("model", DEFAULT_MODEL)
+                    if core.infer_provider(saved_m) == getattr(self, "_active_provider", core.DEFAULT_PROVIDER):
+                        self.model_var.set(saved_m)
                     self.glossary.delete("1.0", "end")
                     self.glossary.insert("1.0", profile.get("glossary", ""))
                 else:
@@ -1359,6 +1503,11 @@ class Application(tk.Tk):
             self.status_var.set("已有字幕已导入并保存为项目；可直接校对和导出，未调用翻译 API。")
             self.log("已建立可继续编辑的 project.json；下次打开此项目即可保留所有校对结果。")
             self.notebook.select(0)
+            if Path(path).suffix.lower() == ".ass":
+                confirm = AssTimingConfirmDialog(self, context="import")
+                self.wait_window(confirm)
+                if confirm.result and confirm.result.get("apply"):
+                    self._apply_timing_rule_to_project(confirm.result["rule"])
         except (UserError, OSError) as exc:
             messagebox.showerror("无法保存导入项目", save_error_text(exc))
 
@@ -1422,8 +1571,7 @@ class Application(tk.Tk):
           · 给「这一句 + 现在译文 + 他期望的中文」→ **5/5 全对**
         所以他的中文反馈就是那把钥匙 —— 他不用懂日文。
         """
-        key = self.api_key_var.get().strip()
-        model = self.model_var.get().strip() or DEFAULT_MODEL
+        prov, key, model = self._api_config()
         glossary = self.glossary.get("1.0", "end-1c").strip()
         cues = (self.project or {}).get("cues") or []
         idx = next((i for i, r in enumerate(cues) if r["id"] == row["id"]), None)
@@ -1434,11 +1582,11 @@ class Application(tk.Tk):
         keywords = ja_fix.note_keywords(note)
         self.status_var.set("正在问模型：这句正确的日文该怎么写…")
         self.log(f"第 {row['id']} 条：拿你说的「{note}」去反推正确写法，并试翻一次核对。")
-        box = {"done": False, "fix": None, "zh": "", "ok": None, "error": None}
+        box = {"done": False, "fix": None, "zh": "", "ok": None, "error": None, "cny": 0.0}
 
         def work():
             try:
-                client = DeepSeekClient(key, model)
+                client = DeepSeekClient(key, model, provider=prov)
                 box["fix"] = ja_fix.guess_fix(row.get("source") or "", before_zh, note, context,
                                               client,
                                               language=(self.project or {}).get("language") or "ja")
@@ -1452,6 +1600,7 @@ class Application(tk.Tk):
                         box["ok"] = ja_fix.judge_fix(note, before_zh, box["zh"], client)
                     except Exception:                        # noqa: BLE001
                         box["ok"] = None
+                box["cny"] = client.spent()["cny"]
             except Exception as exc:                     # noqa: BLE001
                 box["error"] = exc
             finally:
@@ -1465,6 +1614,8 @@ class Application(tk.Tk):
         if not box["done"]:
             self.after(200, lambda: self._wait_auto_fix(box, row, name, note, before_zh, keywords))
             return
+        if box.get("cny"):
+            self.record_spend(box["cny"])
         self.status_var.set("")
         fix = box["fix"]
         if box["error"] is not None:
@@ -1554,16 +1705,17 @@ class Application(tk.Tk):
         """
         ids = {int(i) for i in ids if i is not None}
         rows = [r for r in (self.project or {}).get("cues") or [] if r["id"] in ids]
-        key = self.api_key_var.get().strip()
+        prov, key, model = self._api_config()
         if not rows or not key or not self.project_path:
             return 0
         try:
-            client = DeepSeekClient(key, self.model_var.get().strip() or DEFAULT_MODEL)
+            client = DeepSeekClient(key, model, provider=prov)
             glossary = self.glossary.get("1.0", "end-1c").strip()
             language = (self.project or {}).get("language") or "ja"
             got = client.translate_safe(
                 [Cue(r["id"], r["start"], r["end"], r.get("source") or "") for r in rows],
                 language, [], glossary)
+            self.record_spend(client.spent()["cny"])
         except Exception as exc:                             # noqa: BLE001
             self.log(f"中文重翻失败（{type(exc).__name__}），原文已经改对了，中文可以稍后补翻。")
             return 0
@@ -1898,11 +2050,11 @@ class Application(tk.Tk):
             return
         if self.queue_files and not self.in_queue:
             if mode == "translate" and not self.api_key_var.get().strip():
-                messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写 DeepSeek API 密钥，或先选择「仅识别原文」。")
+                messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写当前服务商的 API 密钥，或先选择「仅识别原文」。")
                 self.notebook.select(1)
                 self.key_entry.focus_set()
                 return
-            if mode == "translate" and not messagebox.askyesno("开始队列翻译", f"队列共 {len(self.queue_files)} 个文件，将依次识别并翻译。\n翻译费用按 DeepSeek 官方账单结算；每个文件的费用预估会写入日志。\n\n必须确认后才会开始。是否开始？"):
+            if mode == "translate" and not messagebox.askyesno("开始队列翻译", f"队列共 {len(self.queue_files)} 个文件，将依次识别并翻译。\n翻译费用按所选服务商官方账单结算；每个文件的费用预估会写入日志。\n\n必须确认后才会开始。是否开始？"):
                 return
             self.in_queue = True
             self.queue_mode = mode
@@ -1927,15 +2079,29 @@ class Application(tk.Tk):
             return
         chinese = (self.project or {}).get("subtitle_mode") == "chinese"
         complete = self.project and self.project["cues"] and all(clean(r["zh"]) for r in self.project["cues"])
-        if self.project and self.project.get("recognition_complete") and (mode == "transcribe" or chinese or (complete and not self.force_var.get())):
-            self.manual_export(mode != "transcribe", ask=False)
-            return
+        force_retranscribe = False
+        if self.project and self.project.get("recognition_complete"):
+            src_file = Path(self.project.get("input") or self.source_var.get() or "")
+            is_sub_file = src_file.suffix.lower() in (".srt", ".ass")
+            if mode == "transcribe" and not self.in_queue and not chinese and not is_sub_file and src_file.is_file():
+                if messagebox.askyesno(
+                    "重新识别原视频？",
+                    f"当前项目已有 {len(self.project.get('cues') or [])} 条已识别字幕。\n\n"
+                    "要按新版语义断句与波形校轴重新识别原视频吗？\n"
+                    "（选「是」会重新生成本项目的原文与时间轴，原有导出目录不受影响；选「否」则保持现状。）",
+                ):
+                    force_retranscribe = True
+                else:
+                    return
+            elif mode == "transcribe" or chinese or (complete and not self.force_var.get()):
+                self.manual_export(mode != "transcribe", ask=False)
+                return
         if mode == "translate" and self.force_var.get() and self.project:
             count = sum(bool(clean(r["zh"])) for r in self.project["cues"])
             if count and not messagebox.askyesno("重新翻译全部", f"当前已有 {count} 条中文译文。继续会重新调用 API 并替换这些译文。\n仅需补译时，请取消并关闭“重新翻译全部”。"):
                 return
         if mode == "translate" and not self.api_key_var.get().strip():
-            messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写 DeepSeek API 密钥，或先选择「仅识别原文」。")
+            messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写当前服务商的 API 密钥，或先选择「仅识别原文」。")
             self.notebook.select(1)
             self.key_entry.focus_set()
             return
@@ -1953,12 +2119,12 @@ class Application(tk.Tk):
                     cues_for_estimate = None
             if cues_for_estimate:
                 from core import cost_message, estimate_cost
-                model = self.model_var.get().strip()
-                estimate = estimate_cost(cues_for_estimate, model, self.force_var.get())
-                current = estimate["peak_cost"] if estimate["is_peak"] else estimate["off_cost"]
+                prov, _k, model = self._api_config()
+                estimate = estimate_cost(cues_for_estimate, model, self.force_var.get(), provider=prov)
+                current = estimate.get("current_cost", estimate["peak_cost"] if estimate["is_peak"] else estimate["off_cost"])
                 if estimate["count"] and self.in_queue:
                     self.log(f"费用预估（队列模式自动继续）：约 {estimate['count']} 条字幕，"
-                             f"{estimate['period_note']}，预计约 ¥{current:.2f}；实际以官方账单为准。")
+                             f"{estimate['period_note']}，预计约 {core.format_cny(current)}；实际以官方账单为准。")
                 elif estimate["count"] and not messagebox.askyesno(
                         "翻译费用预估", cost_message(estimate, model) + "\n\n是否继续？"):
                     return
@@ -1970,7 +2136,8 @@ class Application(tk.Tk):
             messagebox.showinfo("输出目录", "请先选择输出目录。")
             return
         local = self.local_model_var.get().strip()
-        needs_asr = not (self.project or {}).get("recognition_complete") and Path(self.source_var.get()).suffix.lower() not in (".srt", ".ass")
+        src_for_asr = (self.project or {}).get("input") if force_retranscribe else self.source_var.get()
+        needs_asr = (force_retranscribe or not (self.project or {}).get("recognition_complete")) and Path(src_for_asr or "").suffix.lower() not in (".srt", ".ass")
         if needs_asr and local and not (Path(local) / "model.bin").is_file():
             messagebox.showerror("模型目录", "本地模型文件夹中没有 model.bin。请选择完整的 faster-whisper 模型，或清空该字段自动下载。")
             return
@@ -1978,11 +2145,13 @@ class Application(tk.Tk):
             return
         self.save_settings()
         effective_mode = "transcribe" if self.pending_translate else mode
+        prov, api_key, model = self._api_config()
         config = {"input": self.source_var.get(), "project_path": self.project_path, "output": self.out_var.get(),
                   "asr_model": local or self.asr_var.get(), "language": core.language_code(self.lang_var.get()) or "",
                   "device": "cpu" if self.device_var.get().startswith("CPU") else "cuda", "model_dir": str(USER_DIR / "models"),
-                  "api_key": self.api_key_var.get(), "model": self.model_var.get().strip(),
-                  "glossary": self.glossary.get("1.0", "end-1c").strip(), "force": self.force_var.get(), "mode": effective_mode,
+                  "provider": prov, "api_key": api_key, "model": model,
+                  "glossary": self.glossary.get("1.0", "end-1c").strip(), "force": self.force_var.get(),
+                  "force_retranscribe": force_retranscribe, "mode": effective_mode,
                   "ass_style_file": self.ass_style_var.get().strip() or None, "ass_style_name": self.ass_style_name_var.get(),
                   "tidy_axis": bool(self.tidy_var.get()),
                 "separate_vocals": bool(self.separate_var.get()),
@@ -2005,16 +2174,16 @@ class Application(tk.Tk):
             if not self.project or not self.project.get("recognition_complete"):
                 raise UserError("识别结果不可用，请重试。")
             from core import cost_message, estimate_cost
-            model = self.model_var.get().strip()
-            estimate = estimate_cost(self.project["cues"], model, False)
+            prov, api_key, model = self._api_config()
+            estimate = estimate_cost(self.project["cues"], model, False, provider=prov)
             if not estimate["count"]:
                 self.log("原文已全部识别，没有需要翻译的条目。")
                 return
             if not messagebox.askyesno("翻译费用预估", "本地识别已完成。\n\n" + cost_message(estimate, model) + "\n\n是否继续？"):
                 self.log("已取消翻译；原文已保存，可稍后打开项目继续。")
                 return
-            if not self.api_key_var.get().strip():
-                messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写 DeepSeek API 密钥，或打开项目后继续。")
+            if not api_key:
+                messagebox.showinfo("填写密钥", "请在「翻译与识别设置」填写当前服务商的 API 密钥，或打开项目后继续。")
                 self.notebook.select(1)
                 self.key_entry.focus_set()
                 return
@@ -2023,7 +2192,7 @@ class Application(tk.Tk):
             config = {"input": self.source_var.get(), "project_path": self.project_path, "output": self.out_var.get(),
                       "asr_model": local or self.asr_var.get(), "language": core.language_code(self.lang_var.get()) or "",
                       "device": "cpu" if self.device_var.get().startswith("CPU") else "cuda", "model_dir": str(USER_DIR / "models"),
-                      "api_key": self.api_key_var.get(), "model": self.model_var.get().strip(),
+                      "provider": prov, "api_key": api_key, "model": model,
                       "glossary": self.glossary.get("1.0", "end-1c").strip(), "force": False, "mode": "translate",
                       "separate_vocals": bool(self.separate_var.get()),
                       "ja_fix_local": ja_fix.project_rules(self.project)}
@@ -2056,7 +2225,8 @@ class Application(tk.Tk):
         self.progress["value"] = 0
         self.status_var.set("正在配置显卡组件…" if config is None else "正在准备任务…")
         if config is not None:
-            self.log("开始处理。识别在本地运行；翻译会消耗 DeepSeek API 额度。" if config["mode"] == "translate" else "开始识别原文，不调用 DeepSeek。")
+            pname = core.provider_name(config.get("provider"))
+            self.log(f"开始处理。识别在本地运行；翻译将调用 {pname} API。" if config["mode"] == "translate" else "开始识别原文，不调用翻译 API。")
         try:
             self.proc.start()
             self.diagnostics.set_worker(self.proc.pid)
@@ -2109,6 +2279,9 @@ class Application(tk.Tk):
                     self.log(value)
                 elif kind == "progress":
                     self.progress["value"] = value
+                elif kind == "usage":
+                    if isinstance(value, dict) and value.get("cny") is not None:
+                        self.record_spend(value.get("cny", 0.0))
                 elif kind == "project":
                     try:
                         self.reload_project(value)
@@ -2277,21 +2450,22 @@ class Application(tk.Tk):
             if not auto:
                 self.log("还没有中文字幕，自检没有可检查的内容。")
             return
-        model = self.model_var.get().strip() or DEFAULT_MODEL
+        prov, key, model = self._api_config()
         glossary = self.glossary.get("1.0", "end-1c").strip()
         batches = (len(cues) + chinese_check.BATCH - 1) // chinese_check.BATCH
         self.checking = True
         self.status_var.set("正在检查中文…")
         self.log(f"中文自检开始：{len(cues)} 条，分 {batches} 批问模型。")
-        box = {"done": False, "result": None, "error": None}
+        box = {"done": False, "result": None, "error": None, "cny": 0.0}
 
         def work():
             try:
-                client = DeepSeekClient(key, model)
+                client = DeepSeekClient(key, model, provider=prov)
                 # 语言跟着项目走：提示词用对应语言的话术（判据完全一样，见 system_prompt）
                 box["result"] = chinese_check.check(
                     cues, glossary, client,
                     language=(self.project or {}).get("language") or "ja")
+                box["cny"] = client.spent()["cny"]
             except Exception as exc:                          # noqa: BLE001
                 box["error"] = exc
             finally:
@@ -2306,6 +2480,8 @@ class Application(tk.Tk):
             self.after(300, lambda: self._wait_chinese_check(box, auto))
             return
         self.checking = False
+        if box.get("cny"):
+            self.record_spend(box["cny"])
         self.status_var.set("")
         if box["error"] is not None:
             self.log(f"中文自检没跑成（{type(box['error']).__name__}），不影响导出。")
@@ -2335,6 +2511,142 @@ class Application(tk.Tk):
             # 不做成模态：双击跳转后这个窗口会自己关掉，但如果他不双击、
             # 只是想一边看清单一边改，模态会挡住主界面 ✗（使用者反馈过"没有反馈"）
             self.show_chinese_check()
+
+    def merge_with_next(self):
+        """把当前选中的字幕和紧挨着的下一句合并成一条（人点击确认才改）。"""
+        if self.busy:
+            return
+        if not self.project or not self.project.get("cues"):
+            messagebox.showinfo("先载入字幕", "请先打开项目或完成识别后再合并。")
+            return
+        if not self.project_path:
+            messagebox.showinfo("还没存过", "这个项目还没有保存过，先保存再合并。")
+            return
+        if not self.save_current(silent=True):
+            return
+        cues = self.project.get("cues") or []
+        cur_id = self.selected_id
+        pos = next((i for i, r in enumerate(cues) if int(r.get("id", 0)) == cur_id), None)
+        if pos is None:
+            messagebox.showinfo("先选一行", "请先在上方表格里选中要合并的那一条。")
+            return
+        if pos + 1 >= len(cues):
+            messagebox.showinfo("不能合并", "已经是最后一条，没有下一句可合并。")
+            return
+        first, second = cues[pos], cues[pos + 1]
+        lang = (self.project or {}).get("language") or "ja"
+        joiner = " " if lang not in ("ja", "zh") else ""
+        preview = clean(joiner.join(p.strip() for p in (first.get("source", ""), second.get("source", "")) if p.strip()))
+        if not messagebox.askyesno(
+                "合并到下一句",
+                f"把第 {first['id']} 条「{first.get('source', '')}」和第 {second['id']} 条「{second.get('source', '')}」合成一条？\n\n"
+                f"· 合并后原文：{preview}\n"
+                "· 这条的中文会被清空（半截译文硬接会出错，之后点「识别并翻译 / 继续」只会补这一条）\n"
+                "· 后面的条目编号会往前顺移一位"):
+            return
+        updated, info = core.apply_merge_groups(self.project, [[int(first["id"]), int(second["id"])]], strict=False)
+        if updated is None:
+            messagebox.showerror("不能合并", (info or {}).get("error", "未知原因。"))
+            return
+        try:
+            save_project(self.project_path, updated)
+        except (OSError, UserError) as exc:
+            messagebox.showerror("没存上", save_error_text(exc))
+            return
+        self.reload_project(self.project_path)
+        self.jump_to_cue(int(first["id"]))
+        grp = (info.get("groups") or [{}])[0]
+        self.log(f"手动合句：第 {first['id']} + {second['id']} 条合并为「{grp.get('merged', preview)}」（中文已清空，可点继续补译）。")
+
+    def run_ai_merge(self):
+        """请翻译模型分析可合并的相邻碎句，先预览确认再修改项目。"""
+        if self.busy or self.ai_merging:
+            return
+        if not self.project or not self.project.get("cues"):
+            messagebox.showinfo("先载入字幕", "请先完成识别，或打开项目。")
+            return
+        if not self.project_path:
+            messagebox.showinfo("还没存过", "这个项目还没有保存过，先保存再整理。")
+            return
+        prov, key, model = self._api_config()
+        if not key:
+            messagebox.showinfo("需要 API 密钥", "AI 语义合句要调用模型，请先在设置里填好 API 密钥。")
+            return
+        if not self.save_current(silent=True):
+            return
+        cues = [dict(c) for c in (self.project.get("cues") or [])]
+        if len(cues) < 2:
+            messagebox.showinfo("不需要合句", "当前字幕不到 2 条，不需要合并。")
+            return
+        lang = (self.project or {}).get("language") or "ja"
+        self.ai_merging = True
+        self.ai_merge_button.configure(state="disabled")
+        self.status_var.set("正在分析可合并的碎句…")
+        self.log(f"AI 语义合句分析开始：共 {len(cues)} 条。")
+        box = {"done": False, "groups": [], "error": None, "cny": 0.0}
+
+        def work():
+            try:
+                client = DeepSeekClient(key, model, provider=prov)
+                box["groups"] = core.suggest_ai_merge_groups(cues, client, language=lang)
+                box["cny"] = client.spent()["cny"]
+            except Exception as exc:                          # noqa: BLE001
+                box["error"] = exc
+            finally:
+                box["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, lambda: self._wait_ai_merge(box))
+
+    def _wait_ai_merge(self, box):
+        """等待 AI 语义合句分析结束，先弹预览让使用者确认后再应用。"""
+        if not box["done"]:
+            self.after(300, lambda: self._wait_ai_merge(box))
+            return
+        self.ai_merging = False
+        if box.get("cny"):
+            self.record_spend(box["cny"])
+        if hasattr(self, "ai_merge_button") and not self.busy:
+            self.ai_merge_button.configure(state="normal")
+        self.status_var.set("")
+        if box["error"] is not None:
+            self.log(f"AI 语义合句没跑成（{type(box['error']).__name__}）。")
+            messagebox.showwarning("AI 语义合句没跑成", f"{box['error']}")
+            return
+        groups = box["groups"] or []
+        if not groups:
+            self.log("AI 语义合句：当前分句已较自然，没有建议合并的碎句。")
+            messagebox.showinfo("不需要合句", "当前分句已较自然，没有建议合并的碎句。")
+            return
+        by_id = {int(c.get("id", 0)): c for c in (self.project.get("cues") or [])}
+        preview_lines = []
+        for grp in groups[:15]:
+            ids_txt = "+".join(f"#{cid}" for cid in grp)
+            txts = " / ".join((by_id.get(cid, {}).get("source") or "").strip() for cid in grp)
+            preview_lines.append(f"  · {ids_txt}：{txts}")
+        if len(groups) > 15:
+            preview_lines.append(f"  … 另有 {len(groups) - 15} 组")
+        msg = (
+            f"共找出 {len(groups)} 组建议合并的相邻碎句：\n\n"
+            + "\n".join(preview_lines)
+            + "\n\n是否应用这些合并？\n"
+            "· 被合并几条的中文会清空，之后点「识别并翻译 / 继续」只补这几条；\n"
+            "· 合并前原轴会保留，仍可通过校对工具还原。"
+        )
+        if not messagebox.askyesno("确认 AI 语义合句", msg):
+            self.log("AI 语义合句：已取消应用，原字幕未改动。")
+            return
+        updated, info = core.apply_merge_groups(self.project, groups, strict=True)
+        if updated is None:
+            messagebox.showerror("不能合并", (info or {}).get("error", "未知原因。"))
+            return
+        try:
+            save_project(self.project_path, updated)
+        except (OSError, UserError) as exc:
+            messagebox.showerror("没存上", save_error_text(exc))
+            return
+        self.reload_project(self.project_path)
+        self.log(f"AI 语义合句完成：合并了 {len(info['groups'])} 组，条目从 {info['before_count']} 条变为 {info['after_count']} 条（被合并条的中文已清空，点继续即可补译）。")
 
     def update_ccheck_button(self, count):
         """按钮文字跟着结果走：有可疑就写几处，让人一眼看见。"""
@@ -2728,13 +3040,37 @@ class Application(tk.Tk):
         warning = self.style_edit_warning()
         if warning and not messagebox.askyesno("样式改动对不上", warning + "\n\n仍然要导出吗？"):
             return
+        wanted_keys = (default_export_keys(include_zh, chinese_only) if include is None else set(include))
+        has_ass = ("zh_ass" in wanted_keys) or ("blank" in wanted_keys and blank_format == "ass")
+        timing_rule = None
+        if ask and has_ass:
+            ass_confirm = AssTimingConfirmDialog(self, context="export")
+            self.wait_window(ass_confirm)
+            if ass_confirm.result is None:
+                return
+            if ass_confirm.result.get("apply"):
+                timing_rule = ass_confirm.result["rule"]
         try:
             self.diagnostics.start_task({"mode": "manual_export", "device": "not_used"})
             self.diagnostics.record("media_info", actual_device="not_used")
             self.diagnostics.record("phase", phase="export")
-            files = export_files(self.project_path, self.project, include_zh,
+            export_project = self.project
+            rule_stats = None
+            if timing_rule is not None:
+                adjusted, rule_stats = timing_rules.apply_timing_rule(
+                    self.project["cues"], timing_rule, duration=self.project.get("duration")
+                )
+                export_project = dict(self.project, cues=[asdict(c) for c in adjusted])
+            files = export_files(self.project_path, export_project, include_zh,
                                  self.ass_style_var.get().strip() or None, self.ass_style_name_var.get(),
                                  include=include, blank_format=blank_format)
+            if timing_rule is not None:
+                # 导出副本用规范时间轴，原项目保留未改动版本，只同步 last_export
+                self.project["last_export"] = export_project.get("last_export", "")
+                save_project(self.project_path, self.project)
+                self.log(f"已按打轴规范「{timing_rule['name']}」导出："
+                         f"延后 {rule_stats['extended']} 条、补最短 {rule_stats['min_padded']} 条、"
+                         f"消闪轴 {rule_stats['gaps_closed']} 处、避叠轴 {rule_stats['overlaps_trimmed']} 处。")
             self.diagnostics.record("exported", phase="completed", export_count=len(files))
             self.status_var.set(f"已导出 {len(files)} 份独立文件。")
             self.log("导出位置：" + str(files[0].parent))
@@ -2750,6 +3086,74 @@ class Application(tk.Tk):
                 "导出失败：字幕文件里有些字符存不成原来的编码。\n"
                 "请把这条字幕的文字和来源文件发来排查；SRT / TXT / ASS 可分别重试。\n"
                 "（详细原因已写进诊断包，导出诊断包时不需要另外说明。）")
+
+    def _apply_timing_rule_to_project(self, rule):
+        if not self.project or not self.project.get("cues"):
+            return
+        adjusted, st = timing_rules.apply_timing_rule(
+            self.project["cues"], rule, duration=self.project.get("duration")
+        )
+        self.project["cues"] = [asdict(c) for c in adjusted]
+        save_project(self.project_path, self.project)
+        self.reload_project(self.project_path)
+        summary = (f"已套用打轴规范「{rule['name']}」：延后 {st['extended']} 条、"
+                   f"补最短 {st['min_padded']} 条、消闪轴 {st['gaps_closed']} 处、"
+                   f"避叠轴 {st['overlaps_trimmed']} 处")
+        if st["ends_unified"] or st["reordered"]:
+            summary += f"、统一重叠尾 {st['ends_unified']} 处、同起排序 {st['reordered']} 条"
+        self.status_var.set(summary + "。")
+        self.log(summary + "。")
+
+    def manage_timing_rules(self):
+        has_project = bool(self.project and self.project.get("cues"))
+        dialog = TimingRuleManagerDialog(self, has_project=has_project)
+        self.wait_window(dialog)
+        if dialog.result and dialog.result.get("action") == "apply":
+            if self.save_current(silent=True):
+                self._apply_timing_rule_to_project(dialog.result["rule"])
+
+    def export_pr_cut(self):
+        """看着中文字幕勾选片段，一键导出 Premiere Pro 粗剪 .xml 和对齐的 .srt。"""
+        if not self.project or not self.save_current(silent=True):
+            if not self.project:
+                messagebox.showinfo("暂无字幕", "请先完成识别或打开已保存项目。")
+            return
+        cues = self.project.get("cues") or []
+        if not cues:
+            messagebox.showinfo("暂无字幕", "还没有字幕，请先识别或导入 SRT。")
+            return
+        media_guess = self.source_var.get().strip() or str(self.project.get("input", "")).strip()
+        has_all_zh = all(clean(row.get("zh", "")) for row in cues)
+        dialog = PrCutDialog(self, cues, media_path=media_guess, has_all_zh=has_all_zh)
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return
+        cfg = dialog.result
+        out_dir = (self.out_var.get().strip()
+                   or (str(Path(self.project_path).parent) if self.project_path else str(Path(cfg["media_path"]).parent)))
+        try:
+            res = pr_cut.export_premiere_rough_cut(
+                cfg["media_path"], cues, cfg["keep_ids"], out_dir,
+                language=self.project.get("language") or "ja",
+                srt_mode=cfg["srt_mode"],
+                pad=cfg["pad"],
+                merge_gap=cfg["merge_gap"],
+            )
+            self.status_var.set(f"已导出 PR 粗剪（{res['segments']} 段，{res['kept_cues']} 条字幕）。")
+            self.log(f"PR 粗剪已导出：{res['xml_path'].name} + {res['srt_path'].name}（位置：{res['xml_path'].parent}）")
+            messagebox.showinfo(
+                "PR 粗剪已导出",
+                f"已保留 {res['kept_cues']} 条字幕，自动合并为 {res['segments']} 段视频剪辑。\n\n"
+                f"输出文件（在 {res['xml_path'].parent}）：\n"
+                f"· {res['xml_path'].name}\n"
+                f"· {res['srt_path'].name}\n\n"
+                "在 Premiere Pro 里怎么用：\n"
+                "1. 文件 → 导入，选中 *_PR粗剪.xml\n"
+                "2. 双击项目面板里新出现的序列，就是切好刀的粗剪时间轴\n"
+                "3. 把同目录的 *_PR粗剪.srt 拖进字幕轨（时间已逐帧对齐）",
+            )
+        except (UserError, OSError) as exc:
+            messagebox.showerror("无法导出 PR 粗剪", save_error_text(exc))
 
     def export_diagnostics(self):
         if self.diagnostic_exporting:
@@ -2815,18 +3219,31 @@ class Application(tk.Tk):
         """按勾选状态保存或清除本机密钥；返回是否成功。
 
         **只在明确取消勾选时清除。** 勾着但输入框是空的 → 什么都不做。
-
-        为什么（真出过两次事）：原来是 `if 勾着 and 框里有内容: 存 else: 删`，
-        于是任何「把密钥框清空」的路径（界面异常、测试脚本）在退出时都会把
-        存好的密钥删掉，使用者得重新粘一遍。2026-10-13 被这个坑了两次。
+        兼容单/多服务商：仅存在 DeepSeek 密钥时保持原样传字符串，同时支持并存 Google Gemini 密钥。
         """
         try:
+            import winsecret
             from winsecret import forget_key, save_key
+            prov = getattr(self, "_active_provider", core.DEFAULT_PROVIDER)
+            keys = getattr(self, "provider_keys", None)
+            val = self.api_key_var.get().strip()
+            if keys is None:
+                if not self.remember_var.get():
+                    forget_key()
+                elif val:
+                    save_key(val)
+                return True
             if not self.remember_var.get():
-                forget_key()                      # 明确取消勾选 → 清除（说明里就是这么写的）
-            elif self.api_key_var.get().strip():
-                save_key(self.api_key_var.get().strip())
-            # 勾着但框是空的：不动已存的密钥
+                keys.pop(prov, None)
+                packed = winsecret.pack_keys(keys) if hasattr(winsecret, "pack_keys") else ""
+                if packed:
+                    save_key(packed)
+                else:
+                    forget_key()
+            elif val:
+                keys[prov] = val
+                packed = winsecret.pack_keys(keys) if hasattr(winsecret, "pack_keys") else val
+                save_key(packed)
             return True
         except Exception:
             return False

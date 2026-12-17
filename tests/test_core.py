@@ -442,6 +442,62 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         self.assertEqual([(c.start,c.end) for c in cues],[(0.,1.6),(4.,5.5)])
         self.assertEqual(timestamp(3599.9996),"01:00:00,000")
 
+    def test_soft_split_breaks_hesitation_without_chopping_fluent_sentence(self):
+        # 1) 犹豫长句带省略号：在自然气口切开成短句
+        hesitate = [
+            SimpleNamespace(word="その…", start=0.0, end=1.0),
+            SimpleNamespace(word="でも月に…", start=1.1, end=2.2),
+            SimpleNamespace(word="私は…", start=2.3, end=3.1),
+            SimpleNamespace(word="何回行くのかな?", start=3.2, end=5.4),
+        ]
+        c1 = cues_from_segments([SimpleNamespace(start=0.0, end=5.4, text="x", words=hesitate)], "ja")
+        self.assertEqual([c.source for c in c1], ["その…でも月に…", "私は…何回行くのかな?"])
+
+        # 2) 短句带逗号（<2.2s）：不切碎
+        short_comma = [
+            SimpleNamespace(word="1回だよ、", start=0.0, end=0.7),
+            SimpleNamespace(word="1回", start=0.75, end=1.2),
+        ]
+        c2 = cues_from_segments([SimpleNamespace(start=0.0, end=1.2, text="x", words=short_comma)], "ja")
+        self.assertEqual([c.source for c in c2], ["1回だよ、1回"])
+
+        # 3) 数字并列 "6、7回" 不从顿号中间劈开
+        num_pair = [
+            SimpleNamespace(word="で、まぁ、大体は", start=0.0, end=1.8),
+            SimpleNamespace(word="6、", start=1.85, end=2.4),
+            SimpleNamespace(word="7回ぐらい", start=2.68, end=3.5),
+        ]
+        c_num = cues_from_segments([SimpleNamespace(start=0.0, end=3.5, text="x", words=num_pair)], "ja")
+        self.assertEqual([c.source for c in c_num], ["で、まぁ、大体は6、7回ぐらい"])
+
+        # 4) 偏长日语在从句连接助词「で」处自然断开（不把 5.8s 长句粘死）
+        long_ja = [
+            SimpleNamespace(word="で、大体まぁ、いろんなのを", start=0.0, end=1.6),
+            SimpleNamespace(word="込み込みで", start=1.65, end=3.3),
+            SimpleNamespace(word="1時間半から2時間ぐらいはかかる", start=3.35, end=5.5),
+        ]
+        c_long = cues_from_segments([SimpleNamespace(start=0.0, end=5.5, text="x", words=long_ja)], "ja")
+        self.assertEqual([c.source for c in c_long], ["で、大体まぁ、いろんなのを込み込みで", "1時間半から2時間ぐらいはかかる"])
+
+        # 5) 连贯不停顿的 4.5s 完整句（不超字数软上限）：不拦腰切断
+        fluent = [
+            SimpleNamespace(word="今日は", start=0.0, end=1.1),
+            SimpleNamespace(word="みんなと", start=1.15, end=2.3),
+            SimpleNamespace(word="一緒に", start=2.35, end=3.4),
+            SimpleNamespace(word="遊びます", start=3.45, end=4.5),
+        ]
+        c3 = cues_from_segments([SimpleNamespace(start=0.0, end=4.5, text="x", words=fluent)], "ja")
+        self.assertEqual([c.source for c in c3], ["今日はみんなと一緒に遊びます"])
+
+        # 6) 已说满 2.2s 后出现 0.45s 换气停顿：在停顿处切开
+        paused = [
+            SimpleNamespace(word="昨日は", start=0.0, end=1.2),
+            SimpleNamespace(word="すごく寒かった", start=1.25, end=2.7),
+            SimpleNamespace(word="気がします", start=3.25, end=4.4),
+        ]
+        c4 = cues_from_segments([SimpleNamespace(start=0.0, end=4.4, text="x", words=paused)], "ja")
+        self.assertEqual([c.source for c in c4], ["昨日はすごく寒かった", "気がします"])
+
     def test_project_never_serializes_credential_and_fingerprint_changes(self):
         p=make_project()
         p["api_key"]="secret-do-not-persist"

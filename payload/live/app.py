@@ -38,9 +38,10 @@ from live.capture import (AudioRing, DEFAULT_SOURCE, FileAudioSource, SystemAudi
                           list_sources, source_label)  # noqa: E402
 from live.overlay import Overlay  # noqa: E402
 from live.pipeline import (DEFAULTS, LiveTranscriber, Translator,  # noqa: E402
-                           latency_notice_text, latency_notice_title, latency_parts,
+                           is_fatal_translate_error, latency_notice_text,
+                           latency_notice_title, latency_parts, load_provider_config,
                            parts_summary)
-from core import LANGUAGES  # noqa: E402
+from core import GEMINI_DEFAULT_MODEL, LANGUAGES, format_cny, provider_name  # noqa: E402
 import friendly_errors  # noqa: E402
 
 FLASH_MODEL = "deepseek-flash"
@@ -136,7 +137,7 @@ def log(msg):
 
 class LiveApp:
     def __init__(self, use_device=True, file_path=None, verbose=False, master=None,
-                 visible=True, language=None):
+                 visible=True, language=None, provider=None, model=None, api_key=None):
         self.use_device = use_device
         self.file_path = file_path
         self.verbose = verbose
@@ -146,6 +147,11 @@ class LiveApp:
         self.visible = visible
         # 识别语言（"ja" / "en"）—— 2026-10-14 之前这里写死日语 ✗ 英文素材用不了
         self.language = language or DEFAULTS["language"]
+        self.provider_override = provider
+        self.model_override = model
+        self.key_override = api_key
+        self.active_provider = provider or "deepseek"
+        self.active_model = model or FLASH_MODEL
         self.out = queue.Queue()          # 工作线程 → 界面线程
         self.base_glossary = self._read_settings_glossary()
         self.glossary_lock = threading.Lock()
@@ -162,6 +168,8 @@ class LiveApp:
         self._notice_done = False
         self._notice_win = None
         self._capture_error_reported = False   # 抓声音中途断掉只报一次（2026-10-29）
+        self._warn_until = 0.0                 # 状态栏保留告警的截止时刻，防止被 0.2s 刷新瞬间冲掉
+        self._last_tr_err = (0.0, "")          # 翻译错误写日志限频：(时间戳, 文本)
         self.ja_lengths = []
         self.zh_lengths = []
         self.seen_ids = set()
@@ -202,6 +210,7 @@ class LiveApp:
         per_step = 0.0
         if trans is not None and trans.stats.get("steps"):
             per_step = trans.stats["seconds"] / trans.stats["steps"]
+        ts = self.translator.stats if self.translator is not None else {}
         return {
             "running": bool(self.capture is not None and self.started_at),
             "minutes": ran / 60.0,
@@ -213,6 +222,11 @@ class LiveApp:
             "budget": DEFAULTS["step"],
             "paused": self.paused,
             "source": source_label(self.source_id),
+            "cost_cny": float(ts.get("cost_cny", 0.0) or 0.0),
+            "input_tokens": int(ts.get("input_tokens", 0) or 0),
+            "output_tokens": int(ts.get("output_tokens", 0) or 0),
+            "provider": self.active_provider,
+            "model": self.active_model,
         }
 
     def result_rows(self):
@@ -307,11 +321,18 @@ class LiveApp:
         # 加载模型要好几秒，这几秒音频已经在走了，用 started_at 算会凭空差出一个加载时间。
         self.capture_wall = time.time()
         self._capture_error_reported = False
+        self._warn_until = 0.0
+        self._last_tr_err = (0.0, "")
 
+        prov, tr_model, tr_key = self._translator_config()
+        self.active_provider = prov
+        self.active_model = tr_model
+        log(f"翻译接口：{provider_name(prov)} / {tr_model}")
         self.translator = Translator(
-            self._key(), FLASH_MODEL, self.current_glossary,
+            tr_key, tr_model, self.current_glossary,
             on_result=lambda r: self.out.put(("subtitle", r)),
-            on_error=lambda e: self.out.put(("warn", f"翻译出错：{friendly_errors.hint(e)}")))
+            on_error=self._on_translate_error,
+            provider=prov)
         self.translator.start()
 
         threading.Thread(target=self._boot, daemon=True).start()
@@ -365,9 +386,42 @@ class LiveApp:
             log("启动失败：\n" + traceback.format_exc())
             self.out.put(("fatal", friendly_errors.explain(exc, context="启动实时字幕时")))
 
-    def _key(self):
+    def _translator_config(self):
+        cfg_prov, cfg_model, cfg_key = load_provider_config(DATA_ROOT)
+        prov = (self.provider_override or cfg_prov or "deepseek").strip().lower()
+        if self.model_override and self.model_override.strip():
+            model = self.model_override.strip()
+        elif prov == "gemini":
+            model = cfg_model if cfg_prov == "gemini" else GEMINI_DEFAULT_MODEL
+        else:
+            model = FLASH_MODEL
+        if self.key_override is not None and self.key_override.strip():
+            key = self.key_override.strip()
+        elif prov == cfg_prov:
+            key = cfg_key
+        else:
+            key = self._key(prov)
+        return prov, model, key
+
+    def _key(self, provider=None):
         from live.pipeline import load_key
-        return load_key(DATA_ROOT)
+        return load_key(DATA_ROOT, provider=provider)
+
+    def _on_translate_error(self, exc):
+        """翻译出错写进运行记录并留足显示时间；密钥/余额等致命错直接明示并停重试。"""
+        hint = friendly_errors.hint(exc)
+        if is_fatal_translate_error(exc):
+            msg = f"翻译已暂停：{hint}（处理后请重开实时字幕）"
+            log(msg)
+            self.out.put(("tr_fatal", msg))
+            return
+        msg = f"翻译出错：{hint}"
+        now = time.time()
+        last_t, last_msg = self._last_tr_err
+        if msg != last_msg or now - last_t >= 30.0:
+            self._last_tr_err = (now, msg)
+            log(msg)
+        self.out.put(("warn", msg))
 
     def _show_latency_notice(self):
         """开启后弹一次「为什么实时字幕有几秒延迟」的提示（2026-10-29 加）。
@@ -447,6 +501,8 @@ class LiveApp:
             while True:
                 kind, payload = self.out.get_nowait()
                 if kind == "subtitle":
+                    if self._warn_until != float("inf"):
+                        self._warn_until = 0.0
                     shown_wall = time.time()
                     self.overlay.show_subtitle(payload)
                     lat = shown_wall - self.capture_wall - payload["end"]
@@ -486,7 +542,12 @@ class LiveApp:
                 elif kind == "placeholder":
                     self.overlay.show_placeholder(payload)
                 elif kind == "warn":
+                    self._warn_until = max(self._warn_until, time.time() + 8.0)
                     self.overlay.set_status(payload)
+                elif kind == "tr_fatal":
+                    self._warn_until = float("inf")
+                    self.overlay.set_status(payload)
+                    self.overlay.show_placeholder(payload, fg="#ff9c9c")
                 elif kind == "fatal":
                     from tkinter import messagebox
                     messagebox.showerror("实时字幕", payload)
@@ -523,8 +584,9 @@ class LiveApp:
                 st = self.transcriber.stats
                 step_txt = (f"｜每步 {st['seconds']/st['steps']:.2f}s/{DEFAULTS['step']:.1f}s"
                             f"｜积压 {self.transcriber.backlog():.0f}s")
-            self.overlay.set_status(f"运行中 {mins:.1f} 分钟｜延迟中位 {med:.1f}s{part_txt}"
-                                    f"｜已出 {len(self.latencies)} 条{step_txt}")
+            if time.time() >= self._warn_until:
+                self.overlay.set_status(f"运行中 {mins:.1f} 分钟｜延迟中位 {med:.1f}s{part_txt}"
+                                        f"｜已出 {len(self.latencies)} 条{step_txt}")
             if self.verbose and self.transcriber and self.transcriber.stats["steps"]:
                 st = self.transcriber.stats
                 now = int(time.time())
@@ -555,6 +617,8 @@ class LiveApp:
                         f" 平均 {ts.get('seconds',0)/max(1,ts.get('batches',1)):.1f}s"
                         f"｜待翻 {self.translator.pending() if self.translator else 0}"
                         f"｜丢旧 {ts.get('dropped',0)}"
+                        + (f"｜大概花费 {format_cny(ts.get('cost_cny', 0.0))}"
+                           if ts.get("input_tokens") or ts.get("output_tokens") else "")
                         + (f"｜拆解 识别{parts_med['recog']:.1f}s 等句{parts_med['assembly']:.1f}s"
                            f" 翻译{parts_med['trans']:.1f}s" if parts_med else ""))
         self.overlay.root.after(200, self._pump)

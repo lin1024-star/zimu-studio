@@ -12,7 +12,9 @@ from tkinter.scrolledtext import ScrolledText
 from core import (Cue, UserError, clean, import_srt_project, parse_time,
                   read_ass_project, read_srt, set_project_duration,
                   set_project_offset, timestamp)
+import pr_cut
 import timeline_qc
+import timing_rules
 
 FONT_FAMILY = "Microsoft YaHei UI" if sys.platform == "win32" else "Noto Sans CJK SC"
 
@@ -1277,4 +1279,603 @@ class JaFixConfirmDialog(tk.Toplevel):
 
     def record(self):
         self.result = "record"
+        self.destroy()
+
+
+class PrCutDialog(tk.Toplevel):
+    """看着中文字幕勾选要留的片段，导出 Premiere Pro 粗剪工程（.xml + 对齐 .srt）。"""
+
+    SRT_MODES = (
+        ("中文字幕 SRT", "zh"),
+        ("双语 SRT（原文＋中文）", "bilingual"),
+        ("仅原文 SRT", "source"),
+    )
+
+    def __init__(self, parent, cues, media_path="", has_all_zh=True):
+        super().__init__(parent)
+        self.title("PR 粗剪 · 看着中文挑片段")
+        self.geometry("1040x680")
+        self.minsize(820, 520)
+        self.transient(parent)
+        self.result = None
+        self.cues = list(cues)
+        self.keep_ids = set()
+        self.max_end = max((float(c.get("end", 0.0)) for c in self.cues), default=0.0)
+
+        init_media = media_path if media_path and Path(media_path).suffix.lower() not in (".srt", ".ass") else ""
+        self.media_var = tk.StringVar(value=init_media)
+        self.search_var = tk.StringVar(value="")
+        self.gap_var = tk.StringVar(value="1.0")
+        self.pad_var = tk.StringVar(value="0.15")
+        self.srt_label_var = tk.StringVar(value="中文字幕 SRT" if has_all_zh else "仅原文 SRT")
+        self.stats_var = tk.StringVar(value="")
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(3, weight=1)
+
+        ttk.Label(body, text="看着中文字幕勾选要保留的话，一键导出 Premiere Pro 粗剪时间轴（.xml）和重新对齐的新 .srt。",
+                  style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        media_row = ttk.Frame(body)
+        media_row.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        media_row.columnconfigure(1, weight=1)
+        ttk.Label(media_row, text="原视频 / 音频").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(media_row, textvariable=self.media_var).grid(row=0, column=1, sticky="ew")
+        ttk.Button(media_row, text="选原视频…", command=self.pick_media).grid(row=0, column=2, padx=(8, 0))
+
+        toolbar = ttk.Frame(body)
+        toolbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(toolbar, text="搜词").pack(side="left")
+        search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=22)
+        search_entry.pack(side="left", padx=(6, 10))
+        self.search_var.trace_add("write", lambda *_: self.render_rows())
+        ttk.Button(toolbar, text="勾选选中", command=lambda: self.mark_selected(True)).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="取消选中", command=lambda: self.mark_selected(False)).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="全选当前", command=lambda: self.mark_visible(True)).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="全不选", command=self.clear_all).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="反选", command=self.invert_visible).pack(side="left", padx=2)
+        ttk.Label(toolbar, textvariable=self.stats_var, style="Muted.TLabel").pack(side="right")
+
+        table = ttk.Frame(body)
+        table.grid(row=3, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=("keep", "id", "time", "zh", "source"),
+                                 show="headings", selectmode="extended", height=16)
+        for col, title, width in (
+            ("keep", "留", 46),
+            ("id", "序号", 52),
+            ("time", "时间段", 165),
+            ("zh", "中文字幕（双击或按空格勾选）", 420),
+            ("source", "原文字幕", 280),
+        ):
+            self.tree.heading(col, text=title)
+            self.tree.column(col, width=width, minwidth=44,
+                             anchor="center" if col in ("keep", "id") else "w",
+                             stretch=col in ("zh", "source"))
+        self.tree.tag_configure("kept", background="#e6f5ea")
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<space>", self._on_space)
+
+        opts = ttk.Frame(body)
+        opts.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(opts, text="合并间隔(秒)").pack(side="left")
+        gap_ent = ttk.Entry(opts, textvariable=self.gap_var, width=6)
+        gap_ent.pack(side="left", padx=(4, 12))
+        ttk.Label(opts, text="前后留余量(秒)").pack(side="left")
+        pad_ent = ttk.Entry(opts, textvariable=self.pad_var, width=6)
+        pad_ent.pack(side="left", padx=(4, 12))
+        ttk.Label(opts, text="配套字幕").pack(side="left")
+        ttk.Combobox(opts, textvariable=self.srt_label_var, state="readonly", width=22,
+                     values=[label for label, _ in self.SRT_MODES]).pack(side="left", padx=(4, 0))
+        self.gap_var.trace_add("write", lambda *_: self.update_stats())
+        self.pad_var.trace_add("write", lambda *_: self.update_stats())
+
+        footer = ttk.Frame(body)
+        footer.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+        ttk.Label(footer, text="提示：按住 Shift/Ctrl 可多选后点「勾选选中」；连续说话会自动合并成一整段，不会切碎。",
+                  style="Muted.TLabel").pack(side="left")
+        ttk.Button(footer, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(footer, text="导出 PR 粗剪（.xml + .srt）", command=self.confirm,
+                   style="Accent.TButton").pack(side="right", padx=(0, 8))
+
+        self.render_rows()
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+
+    def _parse_float(self, var, default, hi):
+        try:
+            val = float(var.get().strip())
+        except (TypeError, ValueError):
+            return default
+        return max(0.0, min(hi, val))
+
+    def pick_media(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="选择对应的原视频或音频文件",
+            filetypes=[("视频 / 音频", "*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.ts *.mp3 *.wav *.m4a *.flac"),
+                       ("所有文件", "*.*")],
+        )
+        if path:
+            self.media_var.set(path)
+
+    def _visible_cues(self):
+        kw = self.search_var.get().strip().lower()
+        if not kw:
+            return self.cues
+        return [c for c in self.cues
+                if kw in str(c.get("zh", "")).lower() or kw in str(c.get("source", "")).lower()]
+
+    def _row_values(self, c):
+        cid = int(c["id"])
+        mark = "☑" if cid in self.keep_ids else "☐"
+        t_range = f"{timestamp(c['start'])[:8]} → {timestamp(c['end'])[:8]}"
+        return (mark, cid, t_range, str(c.get("zh", "")).replace("\n", " "),
+                str(c.get("source", "")).replace("\n", " "))
+
+    def render_rows(self):
+        self.tree.delete(*self.tree.get_children())
+        for c in self._visible_cues():
+            cid = int(c["id"])
+            tags = ("kept",) if cid in self.keep_ids else ()
+            self.tree.insert("", "end", iid=str(cid), values=self._row_values(c), tags=tags)
+        self.update_stats()
+
+    def _refresh_iids(self, iids):
+        by_id = {int(c["id"]): c for c in self.cues}
+        for iid in iids:
+            cid = int(iid)
+            c = by_id.get(cid)
+            if c and self.tree.exists(iid):
+                self.tree.item(iid, values=self._row_values(c),
+                               tags=("kept",) if cid in self.keep_ids else ())
+        self.update_stats()
+
+    def _on_click(self, event):
+        if self.tree.identify_column(event.x) == "#1":
+            iid = self.tree.identify_row(event.y)
+            if iid:
+                cid = int(iid)
+                if cid in self.keep_ids:
+                    self.keep_ids.remove(cid)
+                else:
+                    self.keep_ids.add(cid)
+                self._refresh_iids([iid])
+                return "break"
+        return None
+
+    def _on_double_click(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        cid = int(iid)
+        if cid in self.keep_ids:
+            self.keep_ids.remove(cid)
+        else:
+            self.keep_ids.add(cid)
+        self._refresh_iids([iid])
+
+    def _on_space(self, _event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return "break"
+        # 只要有未勾选的就全勾上，否则全取消
+        ids = [int(i) for i in sel]
+        turn_on = any(cid not in self.keep_ids for cid in ids)
+        for cid in ids:
+            if turn_on:
+                self.keep_ids.add(cid)
+            else:
+                self.keep_ids.discard(cid)
+        self._refresh_iids(sel)
+        return "break"
+
+    def mark_selected(self, keep):
+        sel = self.tree.selection()
+        for iid in sel:
+            cid = int(iid)
+            if keep:
+                self.keep_ids.add(cid)
+            else:
+                self.keep_ids.discard(cid)
+        self._refresh_iids(sel)
+
+    def mark_visible(self, keep):
+        vis = [str(int(c["id"])) for c in self._visible_cues()]
+        for iid in vis:
+            cid = int(iid)
+            if keep:
+                self.keep_ids.add(cid)
+            else:
+                self.keep_ids.discard(cid)
+        self._refresh_iids(vis)
+
+    def clear_all(self):
+        self.keep_ids.clear()
+        self.render_rows()
+
+    def invert_visible(self):
+        vis = [str(int(c["id"])) for c in self._visible_cues()]
+        for iid in vis:
+            cid = int(iid)
+            if cid in self.keep_ids:
+                self.keep_ids.remove(cid)
+            else:
+                self.keep_ids.add(cid)
+        self._refresh_iids(vis)
+
+    @staticmethod
+    def _fmt_mmss(seconds):
+        sec = max(0, int(round(seconds)))
+        m, s = divmod(sec, 60)
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    def update_stats(self):
+        total = len(self.cues)
+        if not self.keep_ids:
+            self.stats_var.set(f"已勾 0 / {total} 条（原总长 {self._fmt_mmss(self.max_end)}）")
+            return
+        gap = self._parse_float(self.gap_var, 1.0, 30.0)
+        pad = self._parse_float(self.pad_var, 0.15, 5.0)
+        dummy = {"exact_fps": 30.0, "duration": self.max_end + pad}
+        plan = pr_cut.plan_rough_cut(self.cues, self.keep_ids, dummy, pad=pad, merge_gap=gap)
+        self.stats_var.set(
+            f"已勾 {len(self.keep_ids)} / {total} 条｜合并成 {len(plan['segments'])} 段｜"
+            f"粗剪后约 {self._fmt_mmss(plan['cut_seconds'])}（原 {self._fmt_mmss(self.max_end)}）"
+        )
+
+    def confirm(self):
+        media = self.media_var.get().strip()
+        if not media or not Path(media).is_file():
+            messagebox.showwarning("请先选原视频", "请先点「选原视频…」指定对应的视频或音频文件。", parent=self)
+            return
+        if not self.keep_ids:
+            messagebox.showwarning("还没勾选片段", "请先双击或按空格勾选至少一条要保留的字幕。", parent=self)
+            return
+        mode_map = dict(self.SRT_MODES)
+        self.result = {
+            "media_path": media,
+            "keep_ids": sorted(self.keep_ids),
+            "merge_gap": self._parse_float(self.gap_var, 1.0, 30.0),
+            "pad": self._parse_float(self.pad_var, 0.15, 5.0),
+            "srt_mode": mode_map.get(self.srt_label_var.get(), "zh"),
+        }
+        self.destroy()
+
+
+class TimingRuleManagerDialog(tk.Toplevel):
+    """打轴规范管理与切换：内置字幕组单人/多人标准，支持自由添加、编辑、删除和一键套用。"""
+
+    MODE_LABELS = (("单人模式", "single"), ("多人模式", "multi"), ("不套用规则", "none"))
+
+    def __init__(self, parent, has_project=False, root_dir=None):
+        super().__init__(parent)
+        self.title("打轴规范 · 管理与切换")
+        self.geometry("960x660")
+        self.minsize(820, 560)
+        self.transient(parent)
+        self.root_dir = root_dir
+        self.store = timing_rules.load_store(root_dir)
+        self.current_id = self.store["active_id"]
+        self.result = None
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(1, weight=1)
+
+        ttk.Label(body, text="可自由添加、切换字幕打轴规范；选择 .ass 时会再次确认要套用的规则。",
+                  style="Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        left = ttk.Frame(body)
+        left.grid(row=1, column=0, sticky="ns", padx=(0, 12))
+        left.rowconfigure(1, weight=1)
+        ttk.Label(left, text="规则列表（★ 为当前默认）").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.listbox = tk.Listbox(left, width=28, font=(FONT_FAMILY, 10), exportselection=False)
+        self.listbox.grid(row=1, column=0, sticky="ns")
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+
+        lbtns = ttk.Frame(left)
+        lbtns.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(lbtns, text="＋ 新建规则", command=self.add_rule).pack(fill="x", pady=2)
+        ttk.Button(lbtns, text="复制为新规则", command=self.duplicate_rule).pack(fill="x", pady=2)
+        self.del_btn = ttk.Button(lbtns, text="删除所选", command=self.delete_rule)
+        self.del_btn.pack(fill="x", pady=2)
+
+        right = ttk.Frame(body)
+        right.grid(row=1, column=1, sticky="nsew")
+        right.columnconfigure(1, weight=1)
+        right.rowconfigure(7, weight=1)
+
+        self.name_var = tk.StringVar()
+        self.mode_var = tk.StringVar()
+        self.ext_var = tk.StringVar()
+        self.min_var = tk.StringVar()
+        self.gap_var = tk.StringVar()
+        self.ov_var = tk.StringVar()
+        self.unify_var = tk.StringVar()
+        self.order_var = tk.BooleanVar(value=False)
+
+        self._edit_widgets = []
+
+        def field(row, label, widget):
+            ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+            widget.grid(row=row, column=1, sticky="ew", pady=4)
+            self._edit_widgets.append(widget)
+            return widget
+
+        field(0, "规则名称", ttk.Entry(right, textvariable=self.name_var))
+        field(1, "适用模式", ttk.Combobox(right, textvariable=self.mode_var, state="readonly",
+                                      values=[lb for lb, _ in self.MODE_LABELS]))
+        field(2, "结束延后 (ms)", ttk.Entry(right, textvariable=self.ext_var))
+        field(3, "最短时长 (ms)", ttk.Entry(right, textvariable=self.min_var))
+        field(4, "消闪轴间隙 (ms)", ttk.Entry(right, textvariable=self.gap_var))
+        field(5, "避叠轴阈值 (ms)", ttk.Entry(right, textvariable=self.ov_var))
+
+        multi_row = ttk.Frame(right)
+        multi_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=4)
+        cb = ttk.Checkbutton(multi_row, text="同开始时间：长轴/长句置底（多人）", variable=self.order_var)
+        cb.pack(side="left")
+        ttk.Label(multi_row, text="　重叠尾统一阈值(ms)").pack(side="left")
+        ue = ttk.Entry(multi_row, textvariable=self.unify_var, width=7)
+        ue.pack(side="left", padx=(4, 0))
+        self._edit_widgets.extend([cb, ue])
+
+        ttk.Label(right, text="规范条文 / 备注").grid(row=7, column=0, sticky="nw", padx=(0, 8), pady=4)
+        self.notes_text = ScrolledText(right, height=8, wrap="word", font=(FONT_FAMILY, 10),
+                                       relief="flat", borderwidth=0, highlightthickness=1,
+                                       highlightbackground="#cbd5e1", background="#ffffff", padx=6, pady=6)
+        self.notes_text.grid(row=7, column=1, sticky="nsew", pady=4)
+
+        self.save_btn = ttk.Button(right, text="保存当前自定义规则修改", command=self.save_current_edit)
+        self.save_btn.grid(row=8, column=1, sticky="e", pady=(6, 0))
+
+        footer = ttk.Frame(body)
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.active_btn = ttk.Button(footer, text="设为默认规则", command=self.set_active)
+        self.active_btn.pack(side="left")
+        if has_project:
+            ttk.Button(footer, text="立即套用到当前项目", command=self.apply_now,
+                       style="Accent.TButton").pack(side="left", padx=(8, 0))
+        ttk.Button(footer, text="关闭", command=self.destroy).pack(side="right")
+
+        self._refresh_list(select_id=self.store["active_id"])
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+
+    def _rule_by_id(self, rid):
+        for r in self.store["rules"]:
+            if r["id"] == rid:
+                return r
+        return self.store["rules"][0]
+
+    def _refresh_list(self, select_id=None):
+        self.listbox.delete(0, "end")
+        target = select_id or self.current_id
+        sel_idx = 0
+        for idx, r in enumerate(self.store["rules"]):
+            prefix = "★ " if r["id"] == self.store["active_id"] else "   "
+            tag = " [内置]" if r.get("builtin") else ""
+            self.listbox.insert("end", f"{prefix}{r['name']}{tag}")
+            if r["id"] == target:
+                sel_idx = idx
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(sel_idx)
+        self.listbox.activate(sel_idx)
+        self._load_rule(self.store["rules"][sel_idx])
+
+    def _on_select(self, _event=None):
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        self._load_rule(self.store["rules"][sel[0]])
+
+    def _load_rule(self, rule):
+        self.current_id = rule["id"]
+        mode_to_label = {m: lb for lb, m in self.MODE_LABELS}
+        self.name_var.set(rule.get("name", ""))
+        self.mode_var.set(mode_to_label.get(rule.get("mode", "single"), "单人模式"))
+        self.ext_var.set(str(rule.get("end_extend_ms", 0)))
+        self.min_var.set(str(rule.get("min_duration_ms", 0)))
+        self.gap_var.set(str(rule.get("close_gap_ms", 0)))
+        self.ov_var.set(str(rule.get("avoid_overlap_ms", 0)))
+        self.unify_var.set(str(rule.get("unify_overlap_end_ms", 0)))
+        self.order_var.set(bool(rule.get("align_same_start_order", False)))
+        self.notes_text.configure(state="normal")
+        self.notes_text.delete("1.0", "end")
+        self.notes_text.insert("1.0", rule.get("notes", ""))
+
+        editable = not rule.get("builtin")
+        state = "normal" if editable else "disabled"
+        for w in self._edit_widgets:
+            if isinstance(w, ttk.Combobox):
+                w.configure(state="readonly" if editable else "disabled")
+            else:
+                w.configure(state=state)
+        self.notes_text.configure(state=state)
+        self.save_btn.configure(state=state)
+        self.del_btn.configure(state=state)
+
+    def _collect_form(self, rid):
+        label_to_mode = dict(self.MODE_LABELS)
+        return timing_rules.normalize_rule({
+            "id": rid,
+            "name": self.name_var.get().strip() or "自定义打轴规则",
+            "mode": label_to_mode.get(self.mode_var.get(), "single"),
+            "end_extend_ms": self.ext_var.get(),
+            "min_duration_ms": self.min_var.get(),
+            "close_gap_ms": self.gap_var.get(),
+            "avoid_overlap_ms": self.ov_var.get(),
+            "align_same_start_order": bool(self.order_var.get()),
+            "unify_overlap_end_ms": self.unify_var.get(),
+            "notes": self.notes_text.get("1.0", "end-1c").strip(),
+        }, builtin=False)
+
+    def add_rule(self):
+        new_rule = timing_rules.normalize_rule({
+            "name": f"自定义规则 {len(self.store['rules']) - len(timing_rules.BUILTIN_RULES) + 1}",
+            "mode": "single",
+            "end_extend_ms": 300,
+            "min_duration_ms": 500,
+            "close_gap_ms": 300,
+            "avoid_overlap_ms": 300,
+            "notes": "可在这里记录你的字幕组或个人打轴备注。",
+        }, builtin=False)
+        self.store["rules"].append(new_rule)
+        timing_rules.save_store(self.store, self.root_dir)
+        self._refresh_list(select_id=new_rule["id"])
+
+    def duplicate_rule(self):
+        src = self._rule_by_id(self.current_id)
+        copy = dict(src)
+        copy.pop("id", None)
+        copy["name"] = f"{src['name']}（副本）"
+        new_rule = timing_rules.normalize_rule(copy, builtin=False)
+        self.store["rules"].append(new_rule)
+        timing_rules.save_store(self.store, self.root_dir)
+        self._refresh_list(select_id=new_rule["id"])
+
+    def save_current_edit(self):
+        rule = self._rule_by_id(self.current_id)
+        if rule.get("builtin"):
+            return
+        updated = self._collect_form(rule["id"])
+        for i, r in enumerate(self.store["rules"]):
+            if r["id"] == rule["id"]:
+                self.store["rules"][i] = updated
+                break
+        timing_rules.save_store(self.store, self.root_dir)
+        self._refresh_list(select_id=updated["id"])
+
+    def delete_rule(self):
+        rule = self._rule_by_id(self.current_id)
+        if rule.get("builtin"):
+            return
+        self.store["rules"] = [r for r in self.store["rules"] if r["id"] != rule["id"]]
+        if self.store["active_id"] == rule["id"]:
+            self.store["active_id"] = timing_rules.DEFAULT_ACTIVE_ID
+        timing_rules.save_store(self.store, self.root_dir)
+        self._refresh_list(select_id=self.store["active_id"])
+
+    def set_active(self):
+        rule = self._rule_by_id(self.current_id)
+        if not rule.get("builtin"):
+            self.save_current_edit()
+        self.store["active_id"] = self.current_id
+        timing_rules.save_store(self.store, self.root_dir)
+        self._refresh_list(select_id=self.current_id)
+
+    def apply_now(self):
+        rule = self._rule_by_id(self.current_id)
+        if not rule.get("builtin"):
+            self.save_current_edit()
+            rule = self._rule_by_id(self.current_id)
+        self.store["active_id"] = rule["id"]
+        timing_rules.save_store(self.store, self.root_dir)
+        self.result = {"action": "apply", "rule": dict(rule)}
+        self.destroy()
+
+
+class AssTimingConfirmDialog(tk.Toplevel):
+    """选择 .ass（导入或导出）时必弹一次：确认是否套用打轴规范，支持现场切换或新建规则。"""
+
+    def __init__(self, parent, context="export", root_dir=None):
+        super().__init__(parent)
+        self.title("ASS 打轴规范确认")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.root_dir = root_dir
+        self.result = None
+        self.store = timing_rules.load_store(root_dir)
+
+        body = ttk.Frame(self, padding=20)
+        body.pack(fill="both", expand=True)
+        heading = ("本次导出包含 .ass 字幕，请确认打轴规范"
+                   if context == "export" else "你选择了 .ass 文件，要按打轴规范整理时间轴吗？")
+        desc = ("选择一套规则后会按规范调整导出 .ass 的时间轴（只调时间与多人排序，不改文字，也不破坏原项目）。"
+                if context == "export" else "如果原 .ass 已经手工打好轴，点「不套用，保持原样」即可原封不动保留。")
+        ttk.Label(body, text=heading, font=(FONT_FAMILY, 15, "bold")).pack(anchor="w")
+        ttk.Label(body, text=desc, style="Muted.TLabel", wraplength=560, justify="left").pack(anchor="w", pady=(6, 14))
+
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        ttk.Label(row, text="打轴规范").pack(side="left", padx=(0, 8))
+        self.choice_var = tk.StringVar()
+        self.combo = ttk.Combobox(row, textvariable=self.choice_var, state="readonly", width=28)
+        self.combo.pack(side="left", fill="x", expand=True)
+        self.combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_summary())
+        ttk.Button(row, text="管理 / 新建规则…", command=self.open_manager).pack(side="left", padx=(10, 0))
+
+        self.summary_var = tk.StringVar()
+        ttk.Label(body, textvariable=self.summary_var, foreground="#137b83",
+                  wraplength=560, justify="left").pack(anchor="w", pady=(12, 10))
+
+        box = ttk.LabelFrame(body, text="规范条文", padding=(12, 8))
+        box.pack(fill="x")
+        self.notes_var = tk.StringVar()
+        ttk.Label(box, textvariable=self.notes_var, style="Muted.TLabel",
+                  wraplength=536, justify="left").pack(anchor="w", fill="x")
+
+        footer = ttk.Frame(body)
+        footer.pack(fill="x", pady=(18, 0))
+        ttk.Button(footer, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(footer, text="不套用，保持原样", command=self.keep_original).pack(side="right", padx=8)
+        ttk.Button(footer, text="按所选规则处理", command=self.confirm, style="Accent.TButton").pack(side="right")
+
+        self._reload_choices()
+        self.bind("<Return>", lambda _e: self.confirm())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+
+    def _reload_choices(self):
+        self.store = timing_rules.load_store(self.root_dir)
+        self._label_to_rule = {}
+        labels = []
+        active_label = ""
+        for r in self.store["rules"]:
+            lb = r["name"]
+            if lb in self._label_to_rule:
+                lb = f"{lb} ({r['id']})"
+            self._label_to_rule[lb] = r
+            labels.append(lb)
+            if r["id"] == self.store["active_id"]:
+                active_label = lb
+        self.combo.configure(values=labels)
+        self.choice_var.set(active_label or (labels[0] if labels else ""))
+        self._refresh_summary()
+
+    def _selected_rule(self):
+        return self._label_to_rule.get(self.choice_var.get()) or timing_rules.get_rule(self.store)
+
+    def _refresh_summary(self):
+        rule = self._selected_rule()
+        self.summary_var.set("当前参数：" + timing_rules.rule_summary(rule))
+        lines = (rule.get("notes") or "（无备注）").splitlines()
+        if len(lines) > 10:
+            lines = lines[:10] + ["……（点「管理 / 新建规则…」查看全部）"]
+        self.notes_var.set("\n".join(lines))
+
+    def open_manager(self):
+        mgr = TimingRuleManagerDialog(self, has_project=False, root_dir=self.root_dir)
+        self.wait_window(mgr)
+        self._reload_choices()
+
+    def keep_original(self):
+        self.result = {"apply": False, "rule": timing_rules.get_rule(self.store, "none")}
+        self.destroy()
+
+    def confirm(self):
+        rule = self._selected_rule()
+        self.store["active_id"] = rule["id"]
+        timing_rules.save_store(self.store, self.root_dir)
+        self.result = {"apply": rule.get("mode") != "none", "rule": dict(rule)}
         self.destroy()

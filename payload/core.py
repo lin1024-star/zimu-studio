@@ -14,6 +14,7 @@ import urllib.request
 
 import errfmt
 import friendly_errors
+import waveform_align
 from dataclasses import asdict, dataclass
 from collections import Counter, defaultdict, deque
 from bisect import bisect_right
@@ -24,8 +25,43 @@ from diagnostics import error_info
 from paths import data_root
 
 APP_VERSION = "2.6"
+RECOGNITION_VERSION = 2  # v2：语义块断句 + 句团级波形/Silero VAD 贴边（自动隔离 v1 旧项目缓存）
+DEFAULT_PROVIDER = "deepseek"
 DEFAULT_MODEL = "deepseek-flash"
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
 API_URL = "https://api.deepseek.com/chat/completions"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+PROVIDERS = {"deepseek": "DeepSeek 官方", "gemini": "Google Gemini 官方"}
+PROVIDER_CHOICES = ("DeepSeek 官方", "Google Gemini 官方")
+PROVIDER_URLS = {"deepseek": API_URL, "gemini": GEMINI_API_URL}
+PROVIDER_MODELS = {
+    "deepseek": (DEFAULT_MODEL, "deepseek-v4-pro"),
+    "gemini": ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite",
+               "gemini-3-flash-preview", "gemini-4-neon", "gemini-2.5-flash"),
+}
+PROVIDER_DEFAULT_MODELS = {"deepseek": DEFAULT_MODEL, "gemini": GEMINI_DEFAULT_MODEL}
+USD_TO_CNY = 7.2
+
+
+def provider_code(choice):
+    """界面下拉选择或代号 -> 内部服务商代码 ('deepseek' | 'gemini')。"""
+    raw = (choice or "").strip()
+    if raw in PROVIDERS:
+        return raw
+    for code, name in PROVIDERS.items():
+        if raw == name:
+            return code
+    return "gemini" if "gemini" in raw.lower() or "谷歌" in raw else DEFAULT_PROVIDER
+
+
+def provider_name(code):
+    return PROVIDERS.get((code or "").strip().lower(), PROVIDERS[DEFAULT_PROVIDER])
+
+
+def infer_provider(model, provider=None):
+    if provider is not None and str(provider).strip():
+        return provider_code(provider)
+    return "gemini" if (model or "").strip().lower().startswith("gemini") else DEFAULT_PROVIDER
 LANGUAGES = {"en": "英语", "ja": "日语", "zh": "中文"}
 # 界面上给的语言选项。**内部对任何 Whisper 支持的语言都成立**（识别把代码直接交给
 # Whisper、翻译也只看代码），这里列几个只是别让下拉框太长。
@@ -977,6 +1013,11 @@ def export_blank(project_path, project, fmt="srt", ass_style_file=None, ass_styl
                         ass_style_file=ass_style_file, ass_style_name=ass_style_name)
 
 
+# 日语从句/语义块安全断开结尾（偏长时在连接助词/终助词处切开，不在词干中间硬劈）
+_JA_CLAUSE_END = re.compile(r"(?:けど|けれど|だけど|から|ので|のに|て|で|し|ね|よ|わ|な|かな|かも)$")
+_JA_ATTACH_HEAD = re.compile(r"^[はがをにでとものやへ、。！？…ぁぃぅぇぉゃゅょっー]")
+
+
 def cues_from_segments(segments, language, stop=None, progress=None, facts=None):
     """把识别结果切成字幕条。
 
@@ -994,10 +1035,11 @@ def cues_from_segments(segments, language, stop=None, progress=None, facts=None)
         if clean(seg.text):
             with_text += 1
         covered = max(covered, float(seg.end))
-        words = list(getattr(seg, "words", None) or [])
+        words = [w for w in (getattr(seg, "words", None) or []) if w.word and w.word.strip()]
         if words:
             group, start, end = [], None, None
-            limit = 38 if language in ("ja", "zh") else 80
+            soft_chars = 22 if language in ("ja", "zh") else 55
+            hard_chars = 32 if language in ("ja", "zh") else 80
 
             def flush():
                 nonlocal group, start, end
@@ -1007,17 +1049,38 @@ def cues_from_segments(segments, language, stop=None, progress=None, facts=None)
                     cues.append(c)
                 group, start, end = [], None, None
 
-            for w in words:
-                if not w.word or not w.word.strip():
-                    continue
-                if group and (w.end - start > 6.0 or len(clean("".join(group) + w.word)) > limit or w.start - end > .8):
-                    flush()
+            for idx, w in enumerate(words):
+                ws, we = float(w.start), float(w.end)
+                gap = (ws - end) if end is not None else 0.0
+                cur_text = clean("".join(group)) if group else ""
+                cur_dur = (end - start) if (start is not None and end is not None) else 0.0
+                nxt_txt = words[idx + 1].word.strip() if idx + 1 < len(words) else ""
+
+                if group:
+                    if we - start > 5.2 or len(clean("".join(group) + w.word)) > hard_chars or gap > .75:
+                        flush()
+                    elif (cur_dur >= 2.2 or len(cur_text) >= 12) and gap >= 0.35:
+                        flush()
+                    elif (cur_dur >= 1.5 or len(cur_text) >= 10) and gap >= 0.22 and re.search(r"[、，,…⋯]$", cur_text):
+                        if not (re.search(r"\d[、，,]$", cur_text) or re.match(r"^\d", w.word.strip())):
+                            flush()
+
                 if start is None:
-                    start = float(w.start)
+                    start = ws
                 group.append(w.word)
-                end = max(float(w.end), start + .01)
-                if end - start >= 1.2 and re.search(r"[.!?。！？][\"'’”」』]*$", w.word.strip()):
+                end = max(we, start + .01)
+                cur_text = clean("".join(group))
+                cur_dur = end - start
+                token = w.word.strip()
+                if cur_dur >= 1.0 and re.search(r"[.!?。！？][\"'’”」』]*$", token):
                     flush()
+                elif (cur_dur >= 2.2 or len(cur_text) >= 14) and re.search(r"(?:[…⋯、，,]|\.{2,})[\"'’”」』]*$", token):
+                    # 避免把 "6、7回" 这类数字并列从顿号处劈开
+                    if not (re.search(r"\d[、，,]$", token) or re.match(r"^\d", nxt_txt)):
+                        flush()
+                elif language == "ja" and (len(cur_text) >= soft_chars or cur_dur >= 3.2):
+                    if _JA_CLAUSE_END.search(token) and (not nxt_txt or not _JA_ATTACH_HEAD.match(nxt_txt)):
+                        flush()
             flush()
         elif clean(seg.text):
             cues.append(Cue(len(cues) + 1, max(0.0, float(seg.start)), max(float(seg.start) + .01, float(seg.end)), clean(seg.text)))
@@ -1128,6 +1191,11 @@ def _transcribe_once(path, model_name, language, device, model_dir, stop, emit):
             "device": "显卡（CUDA）" if device == "cuda" else "CPU",
             "model": model_name,
         })
+        check_cancel(stop)
+        emit("status", "正在按音频波形贴齐时间轴…")
+        cues, align_stats = waveform_align.align_cues_with_media(cues, path)
+        if align_stats.get("aligned"):
+            emit("log", f"已按波形与人声边界校轴：{align_stats['moved']} / {len(cues)} 条修正 ≥50ms（耗时 {align_stats['elapsed']:.1f}s）。")
         return cues, info.language
     finally:
         engine = None
@@ -1702,9 +1770,16 @@ def transcribe(path, model_name, language, device, model_dir, stop, emit, separa
             vocals.unlink(missing_ok=True)
 
 
+def _parse_json_reply(content):
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    return json.loads(text)
+
+
 def validate_translation(content, cues):
     try:
-        obj = json.loads(content)
+        obj = _parse_json_reply(content)
         rows = obj["translations"]
         if not isinstance(rows, list):
             raise ValueError()
@@ -1734,21 +1809,66 @@ TRANSLATE_TEMPERATURE = 0.0
 RETRY_TEMPERATURE = 0.7
 
 
+def _extract_http_error_detail(exc):
+    """安全提取服务端返回的简短错误原因并脱敏，方便定位 400/403/404 具体原因。"""
+    try:
+        raw = exc.read(4096) if getattr(exc, "fp", None) is not None else b""
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    msg = ""
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, list) and obj:
+            obj = obj[0]
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or err.get("status") or "")
+            elif isinstance(err, str):
+                msg = err
+            else:
+                msg = str(obj.get("message") or "")
+    except ValueError:
+        msg = text
+    msg = clean(friendly_errors.redact(msg))
+    return msg[:180]
+
+
 class DeepSeekClient:
-    def __init__(self, api_key, model=DEFAULT_MODEL, stop=None, transport=None):
+    def __init__(self, api_key, model=DEFAULT_MODEL, stop=None, transport=None, provider=None):
         self.key = api_key.strip()
         if not self.key or any(c.isspace() for c in self.key):
-            raise UserError("请填写有效的 DeepSeek API 密钥（不要包含空格或换行）。")
+            raise UserError("请填写有效的 API 密钥（不要包含空格或换行）。")
         self.model = model.strip()
         if not self.model:
-            raise UserError("请填写 DeepSeek 模型名称。")
+            raise UserError("请填写翻译模型名称。")
+        self.provider = infer_provider(self.model, provider)
+        self.api_url = PROVIDER_URLS[self.provider]
         self.stop = stop or threading.Event()
         self.transport = transport or self._post
         self.input_tokens = 0
         self.output_tokens = 0
 
+    def _thinking_params(self):
+        if self.provider == "gemini":
+            low = self.model.lower()
+            if low.startswith("gemini-2.5"):
+                return {"reasoning_effort": "none"}
+            if low.startswith(("gemini-3", "gemini-4")):
+                return {"reasoning_effort": "low"}
+            return {}
+        return {"thinking": {"type": "disabled"}}
+
+    def spent(self, now=None):
+        return calc_token_cost(self.model, self.input_tokens, self.output_tokens,
+                               provider=self.provider, now=now)
+
     def _post(self, body):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        label = "Google Gemini" if self.provider == "gemini" else "DeepSeek"
         # 系统里可能配着一个连不上的代理（代理软件没开、端口已失效），这会让每次请求都秒失败。
         # 连不上就丢掉系统代理改走直连，而不是把错误直接抛给使用者。
         proxies = urllib.request.getproxies()
@@ -1759,7 +1879,7 @@ class DeepSeekClient:
             check_cancel(self.stop)
             # 每次尝试都必须新建 Request：urllib 走代理时会改写 request.host，
             # 复用同一个对象会让接下来“改直连”的那一次仍然连到代理地址。
-            request = urllib.request.Request(API_URL, data=data, headers={
+            request = urllib.request.Request(self.api_url, data=data, headers={
                 "Content-Type": "application/json", "Authorization": "Bearer " + self.key,
                 "User-Agent": "SubtitleStudio/" + APP_VERSION})
             try:
@@ -1769,16 +1889,21 @@ class DeepSeekClient:
                 return json.loads(raw)
             except urllib.error.HTTPError as exc:
                 code = exc.code
+                detail = _extract_http_error_detail(exc)
                 exc.close()
                 if code in (429, 500, 502, 503, 504) and attempt < 2:
                     attempt += 1
                     if self.stop.wait(2 ** attempt):
                         check_cancel(self.stop)
                     continue
-                messages = {400: "请求参数或模型名称不被接受，请检查模型设置。", 401: "API 密钥无效，请检查 DeepSeek 设置。",
-                            402: "DeepSeek 账户余额不足，请充值后继续。", 403: "DeepSeek 拒绝访问，请检查账户权限。",
-                            404: "接口或模型不存在，请检查模型名称。", 429: "DeepSeek 请求过于频繁，请稍后继续。"}
-                raise UserError(f"DeepSeek HTTP {code}：" + messages.get(code, "服务暂时不可用，请稍后继续。")) from None
+                messages = {400: "请求参数或模型名称不被接受，请检查模型设置。",
+                            401: f"API 密钥无效，请检查 {label} 设置。",
+                            402: f"{label} 账户余额不足，请充值后继续。",
+                            403: f"{label} 拒绝访问，请检查 API 密钥权限或地区/账单限制。",
+                            404: "接口或模型不存在，请检查模型名称。",
+                            429: f"{label} 请求过于频繁或超出免费额度限制，请稍后继续。"}
+                suffix = f"（接口返回：{detail}）" if detail else ""
+                raise UserError(f"{label} HTTP {code}：" + messages.get(code, "服务暂时不可用，请稍后继续。") + suffix) from None
             except (urllib.error.URLError, TimeoutError, OSError):
                 if opener is None and proxy_configured:
                     # 系统代理不可用：改用直连重试，这一次不计入重试次数、不等待。
@@ -1790,9 +1915,9 @@ class DeepSeekClient:
                     if self.stop.wait(2 ** attempt):
                         check_cancel(self.stop)
                     continue
-                raise UserError("连接 DeepSeek 失败或超时。已保存完成的翻译；请检查网络后继续。") from None
+                raise UserError(f"连接 {label} 失败或超时。已保存完成的翻译；请检查网络或代理后继续。") from None
             except (ValueError, UnicodeError):
-                raise ResponseError("DeepSeek 未返回有效的 JSON 响应，请稍后继续。") from None
+                raise ResponseError(f"{label} 未返回有效的 JSON 响应，请稍后继续。") from None
 
     def translate(self, cues, language, context, glossary, temperature=TRANSLATE_TEMPERATURE):
         system = (
@@ -1811,7 +1936,7 @@ class DeepSeekClient:
         body = {"model": self.model, "messages": [{"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 "response_format": {"type": "json_object"}, "max_tokens": 8192, "stream": False,
-                "thinking": {"type": "disabled"}, "temperature": temperature}
+                "temperature": temperature, **self._thinking_params()}
         response = self.transport(body)
         usage = response.get("usage", {})
         self.input_tokens += int(usage.get("prompt_tokens", 0) or 0)
@@ -1822,7 +1947,7 @@ class DeepSeekClient:
                 raise ResponseError("翻译响应被截断或未正常完成，正在尝试更小的批次。")
             return validate_translation(choice["message"]["content"], cues)
         except (KeyError, TypeError, IndexError) as exc:
-            raise ResponseError("DeepSeek 返回了不完整的响应。") from exc
+            raise ResponseError("翻译服务商返回了不完整的响应。") from exc
 
     def translate_safe(self, cues, language, context, glossary):
         check_cancel(self.stop)
@@ -1845,11 +1970,12 @@ class DeepSeekClient:
         给「这句识别错了」用：拿使用者的中文反馈去反推正确的日文写法。
         走的是和翻译同一条通道（含代理兜底、重试、用量统计），所以报错口径也一致。
         """
+        eff_max_tokens = max(int(max_tokens), 2048) if self.provider == "gemini" else max_tokens
         body = {"model": self.model,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}],
-                "response_format": {"type": "json_object"}, "max_tokens": max_tokens,
-                "stream": False, "thinking": {"type": "disabled"}, "temperature": 0}
+                "response_format": {"type": "json_object"}, "max_tokens": eff_max_tokens,
+                "stream": False, "temperature": 0, **self._thinking_params()}
         response = self.transport(body)
         usage = response.get("usage", {})
         self.input_tokens += int(usage.get("prompt_tokens", 0) or 0)
@@ -1859,12 +1985,12 @@ class DeepSeekClient:
         except (KeyError, TypeError, IndexError) as exc:
             raise ResponseError("模型没有返回可用的内容。") from exc
         try:
-            return json.loads(content)
+            return _parse_json_reply(content)
         except (ValueError, TypeError) as exc:
             raise ResponseError("模型没有返回可用的 JSON。") from exc
 
 
-def translate_project(path, project, key, model, glossary, stop, emit, force=False, client=None):
+def translate_project(path, project, key, model, glossary, stop, emit, force=False, client=None, provider=None):
     check_cancel(stop)
     if project.get("subtitle_mode") == "chinese":
         emit("log", "这是已完成的中文字幕，只校对和导出，不调用翻译 API。")
@@ -1892,7 +2018,7 @@ def translate_project(path, project, key, model, glossary, stop, emit, force=Fal
     if not pending:
         emit("log", "所有条目已有译文，直接导出，无需调用 API。")
         return
-    client = client or DeepSeekClient(key, model, stop)
+    client = client or DeepSeekClient(key, model, stop, provider=provider)
     batches, batch, chars = [], [], 0
     for i in pending:
         length = len(cues[i].source)
@@ -1919,7 +2045,19 @@ def translate_project(path, project, key, model, glossary, stop, emit, force=Fal
         emit("progress", 100 * count / len(cues))
         emit("project", str(path))
         emit("log", f"已保存中文：{count}/{len(cues)} 条。")
-    emit("log", f"本轮 API 用量：输入 {client.input_tokens} tokens，输出 {client.output_tokens} tokens。费用以 DeepSeek 账单为准。")
+    spent = client.spent()
+    usd_note = f"（约 ${spent['usd']:.4f}）" if spent["usd"] is not None else ""
+    emit("usage", {
+        "provider": spent["provider"],
+        "model": model,
+        "input_tokens": client.input_tokens,
+        "output_tokens": client.output_tokens,
+        "cny": spent["cny"],
+        "usd": spent["usd"],
+    })
+    emit("log", f"本轮 API 用量（{provider_name(spent['provider'])} / {model}）："
+         f"输入 {client.input_tokens} tokens，输出 {client.output_tokens} tokens，"
+         f"本轮大概花了 {format_cny(spent['cny'])}{usd_note}。实际以官方账单为准。")
 
 
 # 官方价格（人民币，元/百万 tokens，按“缓存未命中”的输入价估算）。
@@ -2012,30 +2150,101 @@ def estimate_tokens(text):
     return int(zh * 1.5 + jp * 1.2 + other * 0.3 + 1)
 
 
-def estimate_cost(cues, model, force=False, now=None):
-    """纯本地估算费用，不发起任何请求。返回 dict：
+GEMINI_PRICE_USD = {
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-carbon": (4.00, 20.00),
+}
+GEMINI_FALLBACK_USD = (3.00, 15.00)
 
-    count / input_tokens / output_tokens / peak_cost / off_cost /
-    model_known / is_peak / period_note
-    """
+
+def gemini_price_for(model):
+    """返回 ((输入美元/百万, 输出美元/百万), 是否精确匹配)。未知 Gemini 模型保守按 Flash-Pro 档估算。"""
+    key = (model or "").strip().lower()
+    if key in GEMINI_PRICE_USD:
+        return GEMINI_PRICE_USD[key], True
+    for name, rate in GEMINI_PRICE_USD.items():
+        if key.startswith(name):
+            return rate, True
+    return GEMINI_FALLBACK_USD, False
+
+
+def format_cny(amount):
+    """把人民币金额写成直观文字（低于 1 分显示 4 位小数，不至于显示成 ¥0.00）。"""
+    val = max(0.0, float(amount or 0.0))
+    if 0.0 < val < 0.01:
+        return f"¥{val:.4f}"
+    return f"¥{val:.2f}"
+
+
+def calc_token_cost(model, input_tokens, output_tokens, provider=None, now=None):
+    """按实际/预估 token 数算大概花了多少钱（人民币，Gemini 附带美元）。"""
+    prov = infer_provider(model, provider)
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    if prov == "gemini":
+        (p_in, p_out), known = gemini_price_for(model)
+        usd = in_tok / 1_000_000 * p_in + out_tok / 1_000_000 * p_out
+        return {"provider": prov, "cny": usd * USD_TO_CNY, "usd": usd,
+                "is_peak": None, "model_known": known}
+    prices, known = price_for(model)
+    is_peak, _note = pricing_period(now)
+    rate = prices["peak"] if is_peak else prices["off"]
+    cny = in_tok / 1_000_000 * rate[0] + out_tok / 1_000_000 * rate[1]
+    return {"provider": prov, "cny": cny, "usd": None,
+            "is_peak": is_peak, "model_known": known}
+
+
+def estimate_cost(cues, model, force=False, now=None, provider=None):
+    """纯本地估算费用，不发起任何请求。"""
+    prov = infer_provider(model, provider)
     pending = [c for c in cues if force or not clean(_cue_field(c, "zh"))]
     src_tokens = sum(estimate_tokens(clean(_cue_field(c, "source"))) for c in pending)
     overhead = len(pending) * 40 + 300  # 每批提示词与上下文开销
     input_tokens = src_tokens + overhead
     output_tokens = int(src_tokens * 1.2)
+    if prov == "gemini":
+        (p_in, p_out), model_known = gemini_price_for(model)
+        usd = input_tokens / 1_000_000 * p_in + output_tokens / 1_000_000 * p_out
+        cny = usd * USD_TO_CNY
+        return {"provider": prov, "count": len(pending), "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "peak_cost": cny, "off_cost": cny,
+                "current_cost": cny, "usd_cost": usd, "model_known": model_known,
+                "is_peak": False, "period_note": "Google Gemini 按美元标准单价折算人民币",
+                "holiday_covered": True, "holiday_years": ""}
     prices, model_known = price_for(model)
     peak = input_tokens / 1_000_000 * prices["peak"][0] + output_tokens / 1_000_000 * prices["peak"][1]
     off = input_tokens / 1_000_000 * prices["off"][0] + output_tokens / 1_000_000 * prices["off"][1]
     is_peak, period_note = pricing_period(now)
     covered, years = holiday_coverage(now)
-    return {"count": len(pending), "input_tokens": input_tokens, "output_tokens": output_tokens,
-            "peak_cost": peak, "off_cost": off, "model_known": model_known,
+    current = peak if is_peak else off
+    return {"provider": prov, "count": len(pending), "input_tokens": input_tokens,
+            "output_tokens": output_tokens, "peak_cost": peak, "off_cost": off,
+            "current_cost": current, "usd_cost": None, "model_known": model_known,
             "is_peak": is_peak, "period_note": period_note,
             "holiday_covered": covered, "holiday_years": years}
 
 
 def cost_message(estimate, model):
-    """把估算结果写成给使用者看的费用说明，含峰谷两档价格。"""
+    """把估算结果写成给使用者看的费用说明。"""
+    if estimate.get("provider") == "gemini":
+        cny = estimate.get("current_cost", estimate["peak_cost"])
+        usd = estimate.get("usd_cost", 0.0) or 0.0
+        lines = [f"本次将翻译约 {estimate['count']} 条字幕，",
+                 f"预计调用约 {estimate['input_tokens']:,} 输入 + {estimate['output_tokens']:,} 输出 tokens。",
+                 "",
+                 f"当前服务商：Google Gemini（模型 {model}，按参考汇率 1 美元 ≈ ¥{USD_TO_CNY:.1f} 折算）：",
+                 f"· 预计花费：约 {format_cny(cny)}（约 ${usd:.4f}）",
+                 "· 如果你的 Google AI Studio 账户仍处于免费层级（未绑定付费账单），本次一般不扣费，仅受每分钟限速限制。"]
+        if not estimate["model_known"]:
+            lines += ["", f"注意：模型“{model}”不在内置 Gemini 价格表里，这里按较高单价估算，实际可能更低。"]
+        lines += ["", "估算仅供参考，实际费用以 Google AI Studio / Cloud 官方账单为准。必须确认后才会开始翻译。"]
+        return "\n".join(lines)
     current = estimate["peak_cost"] if estimate["is_peak"] else estimate["off_cost"]
     other = estimate["off_cost"] if estimate["is_peak"] else estimate["peak_cost"]
     lines = [f"本次将翻译约 {estimate['count']} 条字幕，"
@@ -2180,6 +2389,197 @@ def _shift_check_references(project, merged_id, removed_id):
     project["chinese_check"] = fixed_box
 
 
+def _cue_id(cue):
+    return int(cue["id"] if isinstance(cue, dict) else cue.id)
+
+
+def _join_cue_texts(parts, language):
+    joiner = " " if (language or "ja") not in ("ja", "zh") else ""
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    return clean(joiner.join(cleaned)) if cleaned else ""
+
+
+def validate_ai_merge_groups(cues, raw_merges, language="ja", max_gap=0.35, max_dur=4.8, max_chars=None):
+    """校验 AI 建议的相邻合句分组，过滤非法、重叠、间隔过大或过长分组。"""
+    if not cues or not isinstance(raw_merges, list):
+        return []
+    limit_chars = int(max_chars if max_chars is not None else (28 if language in ("ja", "zh") else 70))
+    by_id = {}
+    for c in cues:
+        cid = _cue_id(c)
+        by_id[cid] = c
+
+    valid = []
+    used = set()
+    # 按首 id 排序，保证优先采纳靠前分组且结果有序
+    candidates = []
+    for grp in raw_merges:
+        if not isinstance(grp, (list, tuple)) or not (2 <= len(grp) <= 3):
+            continue
+        try:
+            ids = [int(x) for x in grp]
+        except (TypeError, ValueError):
+            continue
+        candidates.append(ids)
+    candidates.sort(key=lambda xs: xs[0])
+
+    for ids in candidates:
+        if any(ids[k + 1] != ids[k] + 1 for k in range(len(ids) - 1)):
+            continue
+        if any(cid not in by_id or cid in used for cid in ids):
+            continue
+        items = [by_id[cid] for cid in ids]
+        if any(_cue_time(items[k + 1], "start") - _cue_time(items[k], "end") > max_gap for k in range(len(items) - 1)):
+            continue
+        start = _cue_time(items[0], "start")
+        end = max(_cue_time(it, "end") for it in items)
+        if end - start > max_dur:
+            continue
+        merged_txt = _join_cue_texts([_cue_field(it, "source") for it in items], language)
+        if not merged_txt or len(merged_txt) > limit_chars:
+            continue
+        used.update(ids)
+        valid.append(ids)
+    return valid
+
+
+def apply_merge_groups(project, groups, language=None, strict=True):
+    """把指定连续分组的多条字幕合并（供手动合句与 AI 语义合句共用）。"""
+    import polish
+
+    raw_rows = project.get("cues") or []
+    rows = [Cue(**row) for row in raw_rows]
+    lang = language or project.get("language") or "ja"
+    if strict:
+        clean_groups = validate_ai_merge_groups(rows, groups, language=lang)
+    else:
+        by_id = {c.id: c for c in rows}
+        used = set()
+        clean_groups = []
+        for grp in sorted((groups or []), key=lambda g: int(g[0]) if g else 0):
+            if not isinstance(grp, (list, tuple)) or len(grp) < 2:
+                continue
+            try:
+                ids = [int(x) for x in grp]
+            except (TypeError, ValueError):
+                continue
+            if any(ids[k + 1] != ids[k] + 1 for k in range(len(ids) - 1)):
+                continue
+            if any(cid not in by_id or cid in used for cid in ids):
+                continue
+            used.update(ids)
+            clean_groups.append(ids)
+
+    if not clean_groups:
+        return None, {"error": "没有可合并的有效连续条目。"}
+
+    group_by_start = {grp[0]: grp for grp in clean_groups}
+    skip_ids = {cid for grp in clean_groups for cid in grp[1:]}
+    old_to_new = {}
+    removed_ids = set()
+    merged_rows = []
+    infos = []
+
+    for cue in rows:
+        if cue.id in skip_ids:
+            continue
+        if cue.id in group_by_start:
+            ids = group_by_start[cue.id]
+            by_id = {c.id: c for c in rows}
+            items = [by_id[cid] for cid in ids]
+            parts = [it.source for it in items]
+            text = _join_cue_texts(parts, lang)
+            start = items[0].start
+            end = max(it.end for it in items)
+            new_id = len(merged_rows) + 1
+            merged_rows.append(Cue(new_id, start, end, text, ""))
+            removed_ids.update(ids)
+            infos.append({
+                "old_ids": ids,
+                "new_id": new_id,
+                "parts": parts,
+                "merged": text,
+                "start": start,
+                "end": end,
+            })
+        else:
+            new_id = len(merged_rows) + 1
+            old_to_new[cue.id] = new_id
+            merged_rows.append(Cue(new_id, cue.start, cue.end, cue.source, cue.zh))
+
+    updated = dict(project)
+    if not updated.get("axis_raw"):
+        updated["axis_raw"] = [dict(r) for r in raw_rows]
+    updated["cues"] = [asdict(cue) for cue in merged_rows]
+
+    box = updated.get("chinese_check") or {}
+    if box:
+        kept_items = []
+        for item in box.get("items") or []:
+            try:
+                old_id = int(item.get("id", 0))
+            except (TypeError, ValueError):
+                continue
+            if old_id in removed_ids or old_id not in old_to_new:
+                continue
+            fixed = dict(item)
+            fixed["id"] = old_to_new[old_id]
+            kept_items.append(fixed)
+        fixed_box = dict(box)
+        fixed_box["items"] = kept_items
+        updated["chinese_check"] = fixed_box
+
+    updated["axis_review"] = (polish.review_list(merged_rows)
+                              + polish.find_cross_splits(merged_rows)
+                              + polish.find_repeated_blocks(merged_rows))
+    return updated, {
+        "groups": infos,
+        "before_count": len(rows),
+        "after_count": len(merged_rows),
+    }
+
+
+def suggest_ai_merge_groups(cues, client, language="ja", batch_size=60):
+    """分批请翻译模型建议应合并的相邻碎句，经规则硬校验后返回分组列表。"""
+    if not cues or len(cues) < 2:
+        return []
+    max_chars = 26 if language in ("ja", "zh") else 65
+    system = (
+        "You are a subtitle timing editor. Inspect consecutive subtitle cues and ONLY suggest merging adjacent "
+        "short fragments that clearly belong to the same continuous clause/utterance (e.g. broken filler words, "
+        "cut-off phrases, or split idioms). STRICT RULES:\n"
+        f"1) Only merge 2 or 3 strictly consecutive ids [i, i+1] or [i, i+1, i+2] with gap_next <= 0.35s.\n"
+        f"2) Merged total duration must be <= 4.5s and merged text length <= {max_chars} chars.\n"
+        "3) NEVER merge two separate complete sentences or change meaning.\n"
+        '4) Return strict JSON only: {"merges": [[id1, id2], ...]} (empty list [] if none needed).'
+    )
+    items = []
+    for idx, c in enumerate(cues):
+        cid = _cue_id(c)
+        s = _cue_time(c, "start")
+        e = _cue_time(c, "end")
+        gap_next = round(_cue_time(cues[idx + 1], "start") - e, 3) if idx + 1 < len(cues) else 9.99
+        items.append({
+            "id": cid,
+            "dur": round(e - s, 2),
+            "gap_next": gap_next,
+            "text": _cue_field(c, "source"),
+        })
+
+    step = max(2, int(batch_size) - 1)
+    raw_merges = []
+    for start_idx in range(0, len(items), step):
+        batch = items[start_idx:start_idx + int(batch_size)]
+        if len(batch) < 2:
+            break
+        payload = {"language": language or "ja", "cues": batch}
+        data = client.json_chat(system, json.dumps(payload, ensure_ascii=False), max_tokens=1500)
+        merges = data.get("merges") if isinstance(data, dict) else None
+        if isinstance(merges, list):
+            raw_merges.extend(merges)
+    return validate_ai_merge_groups(cues, raw_merges, language=language)
+
+
 def restore_axis_cues(raw, current):
     """还原整理前的轴，同时尽量保留已经翻译好的中文。
 
@@ -2218,7 +2618,7 @@ def run_job(config, stop, emit):
         source = Path(config["input"])
         if not source.is_file():
             raise UserError("找不到视频或 SRT 文件。")
-        recog = {"model": config["asr_model"], "language": config["language"], "version": 1}
+        recog = {"model": config["asr_model"], "language": config["language"], "version": RECOGNITION_VERSION}
         fprint = fingerprint(source)
         signature = hashlib.sha256((fprint + json.dumps(recog, sort_keys=True)).encode()).hexdigest()[:10]
         workdir = Path(config["output"]) / f"{safe_name(source.stem)}_{signature}"
@@ -2230,6 +2630,14 @@ def run_job(config, stop, emit):
             project = {"version": 1, "name": source.stem, "input": str(source.resolve()), "fingerprint": fprint,
                        "recognition": recog, "language": config["language"] or "auto", "cues": [],
                        "recognition_complete": False}
+    force_retranscribe = bool(config.get("force_retranscribe"))
+    if force_retranscribe and Path(project.get("input", "")).suffix.lower() not in (".srt", ".ass"):
+        project["recognition_complete"] = False
+        project["recognition"] = {"model": config["asr_model"], "language": config["language"], "version": RECOGNITION_VERSION}
+        project.pop("chinese_check", None)
+        project.pop("axis_raw", None)
+        project.pop("axis_review", None)
+        emit("log", "已强制重新识别：将按新版断句与波形校轴重新生成时间轴。")
     if project.get("recognition_complete"):
         emit("diagnostic", {"event": "project_reused", "actual_device": "not_used", "recognition_complete": True,
                             "cues_count": len(project["cues"]), "translated_count": sum(bool(clean(c.get("zh", ""))) for c in project["cues"])})
@@ -2273,7 +2681,7 @@ def run_job(config, stop, emit):
     else:
         emit("phase", "translation")
         translate_project(project_path, project, config.get("api_key", ""), config["model"], config["glossary"],
-                          stop, emit, force=config.get("force", False))
+                          stop, emit, force=config.get("force", False), provider=config.get("provider"))
         check_cancel(stop)
         emit("phase", "export")
         files = export_files(project_path, project, include_zh=True,
